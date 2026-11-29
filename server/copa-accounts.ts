@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { Dex } from '../sim/dex';
 import { CLIENT } from './copa-replays';
+import { copaTournaments, maxCopaPhotoSize, readCopaPhoto, writeCopaPhoto } from './copa-tournaments';
 const scrypt = (password: string, salt: string) => new Promise<Buffer>((resolve, reject) => {
 	derive(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 }, (error, value) => {
 		if (error)
@@ -36,6 +37,7 @@ interface Account {
 	avatar?: string;
 	partner?: Partner;
 	nicknameColor?: string;
+	photoVersion?: string;
 	registeredAt?: string;
 	registrationDateRetroactive?: true;
 	trainerCard?: TrainerCard;
@@ -63,7 +65,7 @@ function publicNickname(account: Account) {
 	};
 }
 interface PublicMember extends ReturnType<typeof publicNickname> {
-	id: ID; name: string; avatar: string; partner?: Partner;
+	id: ID; name: string; avatar: string; partner?: Partner; photoVersion?: string;
 }
 interface Session {
 	id: string;
@@ -148,8 +150,11 @@ function isProfileRegion(value: unknown): value is ProfileRegion {
 	return PROFILE_REGIONS.some(region => region === value);
 }
 function validTrainerBanner(value: unknown): value is string {
-	if (typeof value !== 'string' || value.length > 6800) return false;
-	if (!value) return true;
+	return typeof value === 'string' && value.length <= 6800 &&
+		(!value || !!decodeCopaJpeg(value, 480, 180));
+}
+function decodeCopaJpeg(value: unknown, width: number, height: number) {
+	if (typeof value !== 'string') return false;
 	const match = /^data:image\/jpeg;base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
 	if (!match) return false;
 	const bytes = Buffer.from(match[1], 'base64');
@@ -160,7 +165,7 @@ function validTrainerBanner(value: unknown): value is string {
 		const marker = bytes[i + 1], length = bytes.readUInt16BE(i + 2);
 		if (length < 2 || i + length + 2 > bytes.length) return false;
 		if (marker === 0xc0 || marker === 0xc2) {
-			return length >= 8 && bytes.readUInt16BE(i + 5) === 180 && bytes.readUInt16BE(i + 7) === 480;
+			return length >= 8 && bytes.readUInt16BE(i + 5) === height && bytes.readUInt16BE(i + 7) === width && bytes;
 		}
 		i += length + 2;
 	}
@@ -280,7 +285,8 @@ export class CopaAccounts {
 		const result = this.read().then(({ value }) => Object.entries(value.accounts)
 			.filter(([, account]) => account.password && !account.disabled)
 			.map(([id, account]) => ({
-				id: id as ID, name: account.name, avatar: account.avatar || 'unknown', partner: account.partner, ...publicNickname(account),
+				id: id as ID, name: account.name, avatar: account.avatar || 'unknown', partner: account.partner,
+				photoVersion: account.photoVersion, ...publicNickname(account),
 			})));
 		this.memberCache = { expires: this.now() + 30000, result };
 		return result;
@@ -330,13 +336,35 @@ export class CopaAccounts {
 		if (!account?.password || account.disabled) return null;
 		return {
 			name: account.name, avatar: account.avatar || 'unknown', partner: account.partner,
-			registeredAt: account.registeredAt, card: account.trainerCard, ...publicNickname(account),
+			registeredAt: account.registeredAt, card: account.trainerCard, photoVersion: account.photoVersion,
+			...publicNickname(account),
 			achievements: account.achievements || [], titles: account.titles || [],
 			stats: account.battleStats,
 			online: global.Users?.getExact(id)?.connections.some(connection =>
 				connection.user && connection.hasCopaSession(connection.user)) || false,
 		};
 	}
+	async setPhoto(token: unknown, input: unknown) {
+		const { value } = await this.read();
+		const session = this.session(value, token);
+		const bytes = input === null ? null : decodeCopaJpeg(input, 600, 240);
+		if (bytes === false || (bytes && bytes.length > maxCopaPhotoSize)) {
+			throw new AccountError(400, 'Envie um JPEG de 600 × 240 pixels com até 128 KiB.');
+		}
+		const photoVersion = bytes ? secret() : null;
+		if (photoVersion && bytes) await writeCopaPhoto(session.id, photoVersion, bytes);
+		const previous = await this.change(current => {
+			const owner = this.session(current, token);
+			const account = current.accounts[owner.id];
+			const old = account.photoVersion;
+			if (photoVersion) account.photoVersion = photoVersion;
+			else delete account.photoVersion;
+			return old;
+		}, true, false);
+		if (previous) await writeCopaPhoto(session.id, previous, null).catch(() => {});
+		return { photoVersion };
+	}
+
 	async setTrainer(token: unknown, input: unknown) {
 		const data = input as Pick<TrainerCard, 'bio' | 'banner'> | undefined;
 		if (typeof data?.bio !== 'string' || data.bio.length > 360 || !validTrainerBanner(data.banner)) {
@@ -619,12 +647,39 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 		res.setHeader('Access-Control-Allow-Origin', origin);
 	if (req.method === 'OPTIONS' && allowed) {
 		res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-		res.setHeader('Access-Control-Allow-Methods', 'POST');
+		res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
 		res.statusCode = 204;
 		res.end();
 		return true;
 	}
 	const reply = (status: number, value: unknown) => { res.statusCode = status; res.end(JSON.stringify(value)); };
+	const photo = /^\/copa-rinha\/accounts\/photos\/([a-z0-9]{1,18})\.jpg$/.exec(path);
+	if (Config.copaRinhaSingleFormat && req.method === 'GET' && photo) {
+		void (async () => {
+			try {
+				const version = new URLSearchParams(req.url?.split('?')[1]).get('v');
+				if (!version || !/^[a-zA-Z0-9_-]{43}$/.test(version) ||
+					!(await service.publicMembers()).some(member => member.id === photo[1] && member.photoVersion === version)) {
+					return reply(404, {});
+				}
+				const bytes = await readCopaPhoto(photo[1], version);
+				res.setHeader('Cache-Control', 'public, max-age=10');
+				if (!bytes) return reply(404, {});
+				res.setHeader('Content-Type', 'image/jpeg');
+				res.end(bytes);
+			} catch {
+				reply(503, {});
+			}
+		})();
+		return true;
+	}
+	if (Config.copaRinhaSingleFormat && req.method === 'GET' && allowed && path === '/copa-rinha/accounts/tournaments') {
+		void Promise.all([copaTournaments.list(), service.publicMembers()]).then(([tournaments, members]) => {
+			reply(200, { tournaments, members });
+		}, () => reply(503, { error: 'Torneios temporariamente indisponíveis.' }));
+		return true;
+	}
+
 	if (!Config.copaRinhaSingleFormat ||
 		!allowed ||
 		req.method !== 'POST' ||
@@ -635,7 +690,9 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 	}
 	// Decode UTF-8 across transport chunks before parsing password JSON.
 	req.setEncoding('utf8');
-	const bodyLimit = path === '/copa-rinha/accounts/edit-trainer' ? 10240 : 8192;
+	const bodyLimit = path === '/copa-rinha/accounts/photo' ? 176000 :
+		path === '/copa-rinha/accounts/admin' ? 16384 :
+		path === '/copa-rinha/accounts/edit-trainer' ? 10240 : 8192;
 	let body = '', oversized = false;
 	req.on('data', chunk => {
 		if (!oversized) {
@@ -663,7 +720,12 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					const key = process.env.COPA_RINHA_ADMIN_KEY;
 					if (!key || key.length < 43 || !token || !timingSafeEqual(Buffer.from(hash(key)), Buffer.from(hash(token))))
 						throw new AccountError(403, 'Acesso administrativo negado.');
-					if (data.action === 'get-trainer' || data.action === 'save-trainer') {
+					if (data.action === 'tournaments-auth') {
+						result = { authorized: true };
+					} else if (data.action === 'save-tournament') {
+						result = await copaTournaments.save(data.tournament, async () =>
+							new Set((await service.publicMembers()).map(member => member.id)));
+					} else if (data.action === 'get-trainer' || data.action === 'save-trainer') {
 						result = await service.admin(data.action, data.name, data.profile);
 					} else {
 						result = await service.admin(data.action, data.names, Object.hasOwn(data, 'regions') ? data.regions : data.region);
@@ -676,6 +738,8 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					result = { member: member || null };
 				} else if (action === 'trainer') {
 					result = { trainer: await service.trainer(data.name) };
+				} else if (action === 'photo') {
+					result = await service.setPhoto(token, data.photo);
 				} else if (action === 'nickname-color') {
 					result = await service.setNicknameColor(token, data.color);
 				} else if (action === 'edit-trainer') {
