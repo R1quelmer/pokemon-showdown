@@ -19,6 +19,33 @@ function fixture() {
 const password = 'Copa fixture password 928';
 const challenge = '4|' + 'a'.repeat(256);
 describe('Copa private accounts', () => {
+	it('previews only the two migration records without exposing secrets or writing legacy dates', async () => {
+		const store = fixture();
+		const service = new CopaAccounts(store);
+		const source = { name: 'Don Guilherme', password: 'private-hash', badges: ['Kanto'] };
+		const duplicate = { name: 'Userr360', password: 'different-hash', registeredAt: '2026-11-29T10:00:00Z' };
+		Object.assign(store.value().accounts, { donguilherme: source, userr360: duplicate });
+		const snapshot = structuredClone(store.value());
+		const { migrationPreview } = await service.admin('preview-userr360-migration');
+		assert.equal(migrationPreview.original.matches, true);
+		assert.equal(migrationPreview.original.registeredAt, null);
+		assert.equal(migrationPreview.duplicate.matches, true);
+		assert.equal(migrationPreview.duplicate.registeredAt, duplicate.registeredAt);
+		assert.equal(migrationPreview.destination, 'Userr_360');
+		assert(!JSON.stringify(migrationPreview).includes('hash'));
+		assert.deepEqual(store.value(), snapshot);
+	});
+
+	it('accepts the exact migration nickname for an existing account only', async () => {
+		const store = fixture();
+		const service = new CopaAccounts(store);
+		await assert.rejects(service.authenticate('register', 'Userr_360', password), { status: 409 });
+		await assert.rejects(service.authenticate('register', 'Other_Name', password), { status: 400 });
+		await service.authenticate('register', 'Userr360', password);
+		store.value().accounts.userr360.name = 'Userr_360';
+		assert.equal((await service.authenticate('login', 'Userr_360', password)).name, 'Userr_360');
+		assert.equal((await service.trainer('Userr_360')).name, 'Userr_360');
+	});
 	it('persists nickname colors and derives gold from all ten regions', async () => {
 		const store = fixture();
 		const service = new CopaAccounts(store);
@@ -312,6 +339,7 @@ describe('Copa private accounts', () => {
 		}
 		try {
 			const denied = await request('admin', { action: 'list' });
+			assert.equal((await request('admin', { action: 'preview-userr360-migration' })).status, 403);
 			assert.equal(denied.status, 403);
 			assert.equal((await request('admin', {
 				action: 'award-badge', names: ['Riquelme'], regions: ['Kanto', 'Johto'],

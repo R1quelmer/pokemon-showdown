@@ -15,6 +15,7 @@ const scrypt = (password: string, salt: string) => new Promise<Buffer>((resolve,
 });
 const DAY = 86400000;
 const LEGACY_REGISTRATION_DATE = '2026-11-24T03:00:00.000Z';
+const migrationNickname = 'Userr_360';
 const registryKey = 'copa-accounts/v1/registry.json';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -136,7 +137,7 @@ function storage(): AccountStore {
 }
 function nameOf(value: unknown) {
 	if (typeof value !== 'string' ||
-		!/^[a-zA-Z0-9 ]{1,18}$/.test(value.trim()) ||
+		(value.trim() !== migrationNickname && !/^[a-zA-Z0-9 ]{1,18}$/.test(value.trim())) ||
 		!/[a-zA-Z]/.test(value) ||
 		/^guest/i.test(value))
 		throw new AccountError(400, 'Nickname inválido.');
@@ -458,6 +459,7 @@ export class CopaAccounts {
 		if (global.Users?.isTrusted(user.id as ID))
 			throw new AccountError(403, 'Nome protegido pelo servidor oficial.');
 		if (action === 'register') {
+			if (user.name === migrationNickname) throw new AccountError(409, 'Nickname reservado para migração.');
 			if (global.Users?.getExact(user.id)?.connected) throw new AccountError(409, 'Nickname em uso.');
 			const encoded = await passwordHash(password);
 			return this.change(value => {
@@ -523,6 +525,32 @@ export class CopaAccounts {
 	}
 	async validSessions() { return (await this.read()).value; }
 	async admin(action: string, names: unknown, regions?: unknown) {
+		if (action === 'preview-userr360-migration') {
+			// The ordinary read path backfills legacy dates. A preview must never write to R2.
+			const { value } = await (this.source || storage()).read();
+			const describe = (id: string, expectedName: string) => {
+				const account = value.accounts[id];
+				return {
+					id, expectedName, name: account?.name ?? null,
+					matches: account?.name === expectedName && !!account.password,
+					registeredAt: account?.registeredAt ?? null,
+					registrationDateRetroactive: !!account?.registrationDateRetroactive,
+					disabled: !!account?.disabled,
+					sessions: Object.values(value.sessions).filter(session =>
+						session.id === id && session.expires > this.now()).length,
+					badges: account?.badges?.length ?? 0,
+					battles: account?.battleStats?.total ?? 0,
+					hasTournamentPhoto: !!account?.photoVersion,
+				};
+			};
+			return {
+				migrationPreview: {
+					original: describe('donguilherme', 'Don Guilherme'),
+					duplicate: describe('userr360', 'Userr360'),
+					destination: migrationNickname,
+				},
+			};
+		}
 		if (action === 'trainer-species') return { species: getTrainerSpeciesCatalog() };
 		if (action === 'get-trainer' || action === 'save-trainer') return this.adminTrainer(action, names, regions);
 		if (action === 'list') {
