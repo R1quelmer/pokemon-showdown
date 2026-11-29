@@ -36,16 +36,45 @@ describe('Copa private accounts', () => {
 		assert.deepEqual(store.value(), snapshot);
 	});
 
-	it('accepts the exact migration nickname for an existing account only', async () => {
+	it('requires backup and confirmation, preserves profile and protects historical identifiers', async () => {
 		const store = fixture();
 		const service = new CopaAccounts(store);
-		await assert.rejects(service.authenticate('register', 'Userr_360', password), { status: 409 });
-		await assert.rejects(service.authenticate('register', 'Other_Name', password), { status: 400 });
-		await service.authenticate('register', 'Userr360', password);
-		store.value().accounts.userr360.name = 'Userr_360';
+		const original = await service.authenticate('register', 'Don Guilherme', password);
+		const duplicate = await service.authenticate('register', 'Userr360', password);
+		const originalAccount = store.value().accounts.donguilherme;
+		originalAccount.badges = ['Kanto'];
+		originalAccount.nicknameColor = '#75e5fb';
+		await assert.rejects(service.changeNickname({ source: 'Don Guilherme', nickname: 'Userr_360' }), { status: 409 });
+		const change = { source: 'Don Guilherme', nickname: 'New_Name' };
+		const preview = await service.changeNickname(change);
+		assert.equal(preview.newId, 'newname');
+		await assert.rejects(service.changeNickname({ ...change, confirmation: 'invalid' }), { status: 409 });
+		await assert.rejects(service.changeNickname({ ...change, confirmation: preview.confirmation }), { status: 503 });
+		const backups = [];
+		store.backupNickname = async (_, snapshot) => backups.push(structuredClone(snapshot));
+		await service.changeNickname({ ...change, confirmation: preview.confirmation });
+		assert.equal(backups.length, 1);
+		assert.deepEqual(backups[0].account, originalAccount);
+		const migrated = store.value().accounts.newname;
+		assert.equal(migrated.name, 'New_Name');
+		assert.equal(migrated.password, originalAccount.password);
+		assert.equal(migrated.registeredAt, originalAccount.registeredAt);
+		assert.deepEqual(migrated.badges, originalAccount.badges);
+		assert.equal(migrated.nicknameColor, originalAccount.nicknameColor);
+		assert.equal((await service.nicknameAliases()).get('donguilherme'), 'newname');
+		assert.equal((await service.trainer('Don Guilherme')).name, 'New_Name');
+		await assert.rejects(service.authenticate('register', 'Don Guilherme', password), { status: 409 });
+		await assert.rejects(service.grant(original.token, challenge), { status: 401 });
+		assert.equal((await service.grant(duplicate.token, challenge)).name, 'Userr360');
+		assert.equal((await service.authenticate('login', 'New_Name', password)).name, 'New_Name');
+
+		const sameId = { source: 'Userr360', nickname: 'Userr_360' };
+		const sameIdPreview = await service.changeNickname(sameId);
+		await service.changeNickname({ ...sameId, confirmation: sameIdPreview.confirmation });
+		await assert.rejects(service.grant(duplicate.token, challenge), { status: 401 });
 		assert.equal((await service.authenticate('login', 'Userr_360', password)).name, 'Userr_360');
-		assert.equal((await service.trainer('Userr_360')).name, 'Userr_360');
 	});
+
 	it('persists nickname colors and derives gold from all ten regions', async () => {
 		const store = fixture();
 		const service = new CopaAccounts(store);

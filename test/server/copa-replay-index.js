@@ -62,6 +62,33 @@ describe('Copa public replay index', () => {
 		assert.equal(calls[2].input.ContinuationToken, 'nextToken');
 		assert(calls.every(command => !(command.input.Key || '').startsWith('replays/')));
 	});
+	it('merges old and current nickname replay indexes without duplicates across pages', async () => {
+		const fixtures = Array.from({ length: 23 }, (_, i) => {
+			const id = String(i).padStart(32, '0');
+			const key = `${String(i).padStart(13, '0')}-${id}.json`;
+			const userid = i % 2 === 0 ? 'alice' : 'newalice';
+			return { id, userid, key };
+		});
+		const index = replayIndex({ async send(command) {
+			if (command.constructor.name === 'ListObjectsV2Command') {
+				const { Prefix, StartAfter } = command.input;
+				return { Contents: fixtures
+					.filter(entry => (entry.id.endsWith('00') || Prefix.endsWith(`/${entry.userid}/`)) &&
+						Prefix + entry.key > (StartAfter || ''))
+					.map(entry => ({ Key: Prefix + entry.key })) };
+			}
+			const fixture = fixtures.find(entry => command.input.Key.endsWith(entry.id + '.json'));
+			return { Body: { transformToString: async () => JSON.stringify({
+				...replay(), id: fixture.id, players: [{ name: 'Alice', userid: fixture.userid }, replay().players[1]],
+			}) } };
+		} }, 'test');
+		const query = { player: 'newalice', previousPlayers: ['alice'] };
+		const first = await index.list({ ...query, cursor: '' });
+		assert.equal(first.replays.length, 20);
+		const second = await index.list({ ...query, cursor: first.cursor });
+		assert.equal(second.cursor, null);
+		assert.deepEqual([...first.replays, ...second.replays].map(entry => entry.id), fixtures.map(entry => entry.id));
+	});
 	it('skips nonpublic entries even if a stale/bad index object exists', async () => {
 		const index = replayIndex({ async send(command) {
 			if (command.constructor.name === 'ListObjectsV2Command') return { Contents: [{ Key: 'replay-index/v1/all/' + entryKey }] };

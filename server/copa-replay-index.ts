@@ -6,7 +6,7 @@ import type { Replay } from './copa-replays';
 
 export type ReplaySummary = Pick<Replay, 'id' | 'format' | 'createdAt' | 'players' | 'winner' | 'turns' | 'endType'>;
 export interface ReplayPage { replays: ReplaySummary[]; cursor: string | null }
-export interface ReplayQuery { player: string; cursor: string }
+export interface ReplayQuery { player: string; cursor: string; previousPlayers?: string[] }
 const prefix = 'replay-index/v1/';
 export function publicSummary(replay: Replay): ReplaySummary | null {
 	if (replay?.visibility !== 'public' || !/^[A-Za-z0-9_-]{32}$/.test(replay.id) ||
@@ -70,16 +70,35 @@ export function replayIndex(client: S3Client, bucket: string) {
 			cache.clear();
 		},
 		async list(query: ReplayQuery): Promise<ReplayPage> {
-			const path = prefix + (query.player ? `player/${query.player}/` : 'all/');
-			const cacheKey = `${query.player}:${query.cursor}`;
+			const players = [query.player, ...query.previousPlayers || []];
+			const paths = players.map(player => prefix + (player ? `player/${player}/` : 'all/'));
+			const cacheKey = `${players.join(',')}:${query.cursor}`;
 			const cached = cache.get(cacheKey);
 			if (cached && cached.expires > Date.now()) return cached.page;
-			const result = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: path,
-				MaxKeys: 20, ContinuationToken: query.cursor || undefined }));
+			const merged = paths.length > 1;
+			const after = merged && /^r([0-9]{13}-[A-Za-z0-9_-]{32})$/.exec(query.cursor)?.[1];
+			if (merged && query.cursor && !after) throw new Error('Invalid replay cursor');
+			const keys = new Set<string>();
+			let continuation: string | null = null;
+			let truncated = false;
+			for (const path of paths) {
+				const result = await client.send(new ListObjectsV2Command({
+					Bucket: bucket, Prefix: path, MaxKeys: 20,
+					...(merged ? { StartAfter: after ? `${path}${after}.json` : undefined } :
+						{ ContinuationToken: query.cursor || undefined }),
+				}));
+				truncated ||= !!result.IsTruncated || !!result.NextContinuationToken;
+				continuation = result.NextContinuationToken || null;
+				for (const object of (result.Contents || []).slice(0, 20)) {
+					if (object.Key?.startsWith(path)) keys.add(object.Key.slice(path.length));
+				}
+			}
+			const pageKeys = [...keys].sort().slice(0, 20);
+			const last = pageKeys.at(-1);
+			if (merged) continuation = last && (truncated || keys.size > 20) ? `r${last.slice(0, -5)}` : null;
 			const replays: ReplaySummary[] = [];
-			for (const object of (result.Contents || []).slice(0, 20)) {
-				if (!object.Key?.startsWith(path)) continue;
-				const id = /^\d{13}-([A-Za-z0-9_-]{32})\.json$/.exec(object.Key.slice(path.length))?.[1];
+			for (const key of pageKeys) {
+				const id = /^\d{13}-([A-Za-z0-9_-]{32})\.json$/.exec(key)?.[1];
 				if (!id) continue;
 				try {
 					const entry = await client.send(new GetObjectCommand({ Bucket: bucket, Key: `${prefix}records/${id}.json` }));
@@ -87,14 +106,14 @@ export function replayIndex(client: S3Client, bucket: string) {
 					const body = await entry.Body.transformToString();
 					if (Buffer.byteLength(body) > 8192) continue;
 					const summary = publicSummary(JSON.parse(body));
-					if (summary?.id === id && (!query.player || summary.players.some(player => player.userid === query.player))) {
+					if (summary?.id === id && (!query.player || summary.players.some(player => players.includes(player.userid)))) {
 						replays.push(summary);
 					}
 				} catch (error: any) {
 					if (error.name !== 'NoSuchKey' && error.$metadata?.httpStatusCode !== 404) throw error;
 				}
 			}
-			const page = { replays, cursor: result.NextContinuationToken || null };
+			const page = { replays, cursor: continuation };
 			if (cache.size >= 128) cache.clear();
 			cache.set(cacheKey, { expires: Date.now() + 15000, page });
 			return page;

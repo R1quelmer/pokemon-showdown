@@ -124,12 +124,17 @@ function advance(bracket: Match[], previous: Match[]) {
 	}
 }
 
-function validate(input: unknown, registered: ReadonlySet<string>, old?: Tournament): Tournament {
+function validate(
+	input: unknown, registered: ReadonlySet<string>, old: Tournament | undefined, aliases: ReadonlyMap<string, string>
+): Tournament {
 	const data = input as Partial<Tournament>;
 	const known = new Set([...registered, ...old?.direct.flatMap(match => match.players) || [],
 		...old?.bracket.flatMap(match => match.players) || []]);
 	const player = (value: unknown) => {
-		if (value === '' || (typeof value === 'string' && known.has(value))) return value;
+		if (typeof value === 'string') {
+			const id = aliases.get(value) || value;
+			if (!id || known.has(id)) return id;
+		}
 		return invalid('Selecione contas cadastradas.');
 	};
 	const match = (entry: Match): Match => {
@@ -148,11 +153,12 @@ function validate(input: unknown, registered: ReadonlySet<string>, old?: Tournam
 	const entrants = direct.flatMap(entry => entry.players).filter(Boolean);
 	if (new Set(entrants).size !== entrants.length) return invalid('Uma conta ocupa apenas uma vaga na primeira etapa.');
 	const select = (value: unknown, limit: number) => {
-		if (!Array.isArray(value) || value.length > limit ||
-			value.some(id => !entrants.includes(id)) || new Set(value).size !== value.length) {
+		const ids = Array.isArray(value) ? value.map(player) : [];
+		if (!Array.isArray(value) || ids.length > limit ||
+			ids.some(id => !entrants.includes(id)) || new Set(ids).size !== ids.length) {
 			return invalid('Seleção de participantes inválida.');
 		}
-		return value as string[];
+		return ids;
 	};
 	const qualified = select(data.qualified, 8);
 	const tieOrder = select(data.tieOrder, 20);
@@ -173,6 +179,18 @@ function validate(input: unknown, registered: ReadonlySet<string>, old?: Tournam
 	};
 }
 
+function resolveParticipants(tournament: Tournament, aliases: ReadonlyMap<string, string>): Tournament {
+	if (!aliases.size) return tournament;
+	const resolve = (id: string) => aliases.get(id) || id;
+	const match = <T extends Match>(entry: T): T => ({
+		...entry, players: [resolve(entry.players[0]), resolve(entry.players[1])], winner: resolve(entry.winner),
+	});
+	return {
+		...tournament, direct: tournament.direct.map(match), bracket: tournament.bracket.map(match),
+		tieOrder: tournament.tieOrder.map(resolve), qualified: tournament.qualified.map(resolve),
+	};
+}
+
 export class CopaTournaments {
 	private cache?: { until: number, result: ReturnType<CopaTournamentStore['read']> };
 	private store: CopaTournamentStore;
@@ -182,7 +200,7 @@ export class CopaTournaments {
 		this.now = now;
 	}
 
-	async list() {
+	async list(aliases: ReadonlyMap<string, string> = new Map()) {
 		if (!this.cache || this.cache.until <= this.now()) {
 			const result = this.store.read();
 			this.cache = { until: this.now() + 4000, result };
@@ -190,10 +208,12 @@ export class CopaTournaments {
 				if (this.cache?.result === result) this.cache = undefined;
 			});
 		}
-		return (await this.cache.result).value.tournaments;
+		return (await this.cache.result).value.tournaments.map(entry => resolveParticipants(entry, aliases));
 	}
 
-	async save(input: unknown, getRegistered: () => Promise<ReadonlySet<string>>) {
+	async save(
+		input: unknown, getRegistered: () => Promise<ReadonlySet<string>>, aliases: ReadonlyMap<string, string> = new Map()
+	) {
 		if (!input || typeof input !== 'object') return invalid('Campeonato inválido.');
 		const { id, revision } = input as Partial<Tournament>;
 		const { value, etag } = await this.store.read();
@@ -201,7 +221,7 @@ export class CopaTournaments {
 		if (id !== '' && (!old || old.revision !== revision)) {
 			throw new AccountError(409, 'O campeonato mudou. Reabra o editor antes de salvar.');
 		}
-		const next = validate(input, await getRegistered(), old);
+		const next = validate(input, await getRegistered(), old && resolveParticipants(old, aliases), aliases);
 		const tournaments = old ? value.tournaments.map(entry => entry.id === id ? next : entry) :
 			[next, ...value.tournaments];
 		const updated: Catalog = { version: 1, tournaments };

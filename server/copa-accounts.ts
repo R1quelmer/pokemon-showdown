@@ -32,6 +32,9 @@ interface TrainerCard extends TrainerCompetition {
 }
 interface BattleStats { total: number; wins: number; losses: number }
 interface Account {
+	previousNicknameIds?: string[];
+	nicknameHistory?: { from: string, to: string, at: string, backup: string }[];
+	photoStorageId?: string;
 	name: string;
 	password: string | null;
 	disabled?: boolean;
@@ -88,6 +91,7 @@ export interface AccountStore {
 		etag?: string,
 	}>;
 	write(value: Registry, etag?: string): Promise<void>;
+	backupNickname?(key: string, snapshot: unknown): Promise<void>;
 }
 export class AccountError extends Error {
 	status: number;
@@ -129,6 +133,16 @@ function storage(): AccountStore {
 				throw new AccountError(503, 'Contas temporariamente indisponíveis.');
 			}
 		},
+		async backupNickname(Key, snapshot) {
+			const Body = JSON.stringify(snapshot);
+			await client.send(new PutObjectCommand({
+				Bucket: bucket, Key, Body, IfNoneMatch: '*', ContentType: 'application/json',
+			}));
+			const saved = await client.send(new GetObjectCommand({ Bucket: bucket, Key }));
+			if (await saved.Body?.transformToString() !== Body) {
+				throw new AccountError(503, 'Não foi possível verificar o backup.');
+			}
+		},
 		async write(value, etag) {
 			await client.send(new PutObjectCommand({ Bucket: bucket, Key: registryKey, Body: JSON.stringify(value),
 				ContentType: 'application/json', ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' }) }));
@@ -137,7 +151,7 @@ function storage(): AccountStore {
 }
 function nameOf(value: unknown) {
 	if (typeof value !== 'string' ||
-		(value.trim() !== migrationNickname && !/^[a-zA-Z0-9 ]{1,18}$/.test(value.trim())) ||
+		!/^[a-zA-Z0-9][a-zA-Z0-9 _]{0,17}$/.test(value.trim()) ||
 		!/[a-zA-Z]/.test(value) ||
 		/^guest/i.test(value))
 		throw new AccountError(400, 'Nickname inválido.');
@@ -146,6 +160,9 @@ function nameOf(value: unknown) {
 	if (['__proto__', 'constructor', 'prototype'].includes(id))
 		throw new AccountError(400, 'Nickname inválido.');
 	return { name, id };
+}
+function priorNicknameOwner(value: Registry, id: string) {
+	return Object.keys(value.accounts).find(current => value.accounts[current].previousNicknameIds?.includes(id));
 }
 function isProfileRegion(value: unknown): value is ProfileRegion {
 	return PROFILE_REGIONS.some(region => region === value);
@@ -233,7 +250,12 @@ async function matches(password: unknown, stored: string | null) {
 export class CopaAccounts {
 	private source?: AccountStore;
 	private now: () => number;
-	private memberCache?: { expires: number, result: Promise<PublicMember[]> };
+	private memberCache?: {
+		expires: number,
+		result: Promise<PublicMember[]>,
+		aliases: Map<string, string>,
+		photos: Map<string, string>,
+	};
 	constructor(source?: AccountStore, now = () => Date.now()) { this.source = source; this.now = now; }
 	private async read() {
 		const source = this.source || storage();
@@ -283,13 +305,21 @@ export class CopaAccounts {
 	}
 	publicMembers() {
 		if (this.memberCache && this.memberCache.expires > this.now()) return this.memberCache.result;
-		const result = this.read().then(({ value }) => Object.entries(value.accounts)
-			.filter(([, account]) => account.password && !account.disabled)
-			.map(([id, account]) => ({
-				id: id as ID, name: account.name, avatar: account.avatar || 'unknown', partner: account.partner,
-				photoVersion: account.photoVersion, ...publicNickname(account),
-			})));
-		this.memberCache = { expires: this.now() + 30000, result };
+		const aliases = new Map<string, string>();
+		const photos = new Map<string, string>();
+		const result = this.read().then(({ value }) => {
+			for (const [id, account] of Object.entries(value.accounts)) {
+				for (const previous of account.previousNicknameIds || []) aliases.set(previous, id);
+				if (account.photoStorageId) photos.set(id, account.photoStorageId);
+			}
+			return Object.entries(value.accounts)
+				.filter(([, account]) => account.password && !account.disabled)
+				.map(([id, account]) => ({
+					id: id as ID, name: account.name, avatar: account.avatar || 'unknown', partner: account.partner,
+					photoVersion: account.photoVersion, ...publicNickname(account),
+				}));
+		});
+		this.memberCache = { expires: this.now() + 30000, result, aliases, photos };
 		return result;
 	}
 	async setAvatar(proof: Grant, avatar: string) {
@@ -333,7 +363,8 @@ export class CopaAccounts {
 	async trainer(name: unknown) {
 		const { id } = nameOf(name);
 		const { value } = await this.read();
-		const account = value.accounts[id];
+		const current = priorNicknameOwner(value, id) || id;
+		const account = value.accounts[current];
 		if (!account?.password || account.disabled) return null;
 		return {
 			name: account.name, avatar: account.avatar || 'unknown', partner: account.partner,
@@ -341,7 +372,7 @@ export class CopaAccounts {
 			...publicNickname(account),
 			achievements: account.achievements || [], titles: account.titles || [],
 			stats: account.battleStats,
-			online: global.Users?.getExact(id)?.connections.some(connection =>
+			online: global.Users?.getExact(current)?.connections.some(connection =>
 				connection.user && connection.hasCopaSession(connection.user)) || false,
 		};
 	}
@@ -353,7 +384,8 @@ export class CopaAccounts {
 			throw new AccountError(400, 'Envie um JPEG de 600 × 240 pixels com até 128 KiB.');
 		}
 		const photoVersion = bytes ? secret() : null;
-		if (photoVersion && bytes) await writeCopaPhoto(session.id, photoVersion, bytes);
+		const storageId = value.accounts[session.id].photoStorageId || session.id;
+		if (photoVersion && bytes) await writeCopaPhoto(storageId, photoVersion, bytes);
 		const previous = await this.change(current => {
 			const owner = this.session(current, token);
 			const account = current.accounts[owner.id];
@@ -362,7 +394,7 @@ export class CopaAccounts {
 			else delete account.photoVersion;
 			return old;
 		}, true, false);
-		if (previous) await writeCopaPhoto(session.id, previous, null).catch(() => {});
+		if (previous) await writeCopaPhoto(storageId, previous, null).catch(() => {});
 		return { photoVersion };
 	}
 
@@ -426,7 +458,7 @@ export class CopaAccounts {
 		if (!players.some(player => player.account)) return;
 		await this.change(value => {
 			for (const player of players) {
-				const account = player.account && value.accounts[player.account];
+				const account = player.account && value.accounts[priorNicknameOwner(value, player.account) || player.account];
 				if (!account || !account.password || account.disabled) continue;
 				const stats = account.battleStats ||= { total: 0, wins: 0, losses: 0 };
 				stats.total++;
@@ -459,11 +491,10 @@ export class CopaAccounts {
 		if (global.Users?.isTrusted(user.id as ID))
 			throw new AccountError(403, 'Nome protegido pelo servidor oficial.');
 		if (action === 'register') {
-			if (user.name === migrationNickname) throw new AccountError(409, 'Nickname reservado para migração.');
 			if (global.Users?.getExact(user.id)?.connected) throw new AccountError(409, 'Nickname em uso.');
 			const encoded = await passwordHash(password);
 			return this.change(value => {
-				if (Object.hasOwn(value.accounts, user.id))
+				if (Object.hasOwn(value.accounts, user.id) || priorNicknameOwner(value, user.id))
 					throw new AccountError(409, 'Nickname registrado ou reservado.');
 				if (Object.keys(value.accounts).length >= 1000)
 					throw new AccountError(503, 'Limite de contas atingido.');
@@ -506,10 +537,28 @@ export class CopaAccounts {
 			delete value.grants[hash(challenge)];
 			return {
 				id, session: grant.session, expires: value.sessions[grant.session].expires, avatar: value.accounts[id]?.avatar,
+				previousNicknameIds: value.accounts[id]?.previousNicknameIds || [],
 			};
 		});
 	}
-	async protectedName(id: string) { return Object.hasOwn((await this.read()).value.accounts, id); }
+	async protectedName(id: string) {
+		const { value } = await this.read();
+		return Object.hasOwn(value.accounts, id) || !!priorNicknameOwner(value, id);
+	}
+	async nicknameAliases() {
+		const members = this.publicMembers();
+		const aliases = this.memberCache!.aliases;
+		await members;
+		return aliases;
+	}
+	async photoStorageId(id: string, version: string) {
+		const members = this.publicMembers();
+		const { aliases, photos } = this.memberCache!;
+		const entries = await members;
+		const current = aliases.get(id) || id;
+		return entries.some(member => member.id === current && member.photoVersion === version) ?
+			photos.get(current) || current : null;
+	}
 	async logout(token: unknown) {
 		const result = await this.change(value => {
 			this.session(value, token);
@@ -524,6 +573,77 @@ export class CopaAccounts {
 		return result;
 	}
 	async validSessions() { return (await this.read()).value; }
+	async changeNickname(input: { source?: unknown, nickname?: unknown, confirmation?: unknown }) {
+		const source = nameOf(input.source).id;
+		const target = nameOf(input.nickname);
+		const store = this.source || storage();
+		const { value, etag } = await store.read();
+		const account = value.accounts[source];
+		if (!account?.password) throw new AccountError(404, 'Conta cadastrada não encontrada.');
+		if (account.name === target.name) throw new AccountError(409, 'O nickname já é o atual.');
+		if (target.id !== source) {
+			const owner = priorNicknameOwner(value, target.id);
+			if (Object.hasOwn(value.accounts, target.id) || owner && owner !== source ||
+				global.Users?.getExact(target.id)?.connected || global.Users?.isTrusted(target.id as ID)) {
+				throw new AccountError(409, 'O identificador de destino pertence a outra conta, está reservado ou em uso.');
+			}
+		}
+		const confirmation = hash(JSON.stringify([source, target, account]));
+		const preview = {
+			current: account.name, currentId: source, nickname: target.name, newId: target.id,
+			confirmation, history: account.nicknameHistory || [],
+		};
+		if (input.confirmation === undefined) return preview;
+		if (confirmation !== input.confirmation) {
+			throw new AccountError(409, 'O registro mudou. Faça uma nova conferência.');
+		}
+		if (!etag || !store.backupNickname) throw new AccountError(503, 'Backup indisponível.');
+		const at = new Date(this.now()).toISOString();
+		const backup = `copa-accounts/private/nickname-backups/${source}/${secret()}.json`;
+		const snapshot = {
+			source, target: target.id, at, account,
+			photo: account.photoVersion ?
+				await readCopaPhoto(account.photoStorageId || source, account.photoVersion) : null,
+		};
+		if (account.photoVersion && !snapshot.photo) throw new AccountError(503, 'A foto da conta não pôde ser verificada.');
+		await store.backupNickname(backup, {
+			...snapshot, photo: snapshot.photo ? Buffer.from(snapshot.photo).toString('base64') : null,
+		});
+		const previousIds = new Set(account.previousNicknameIds || []);
+		if (source !== target.id) previousIds.add(source);
+		previousIds.delete(target.id);
+		delete value.accounts[source];
+		value.accounts[target.id] = {
+			...account, name: target.name, previousNicknameIds: [...previousIds],
+			photoStorageId: account.photoStorageId || source,
+			nicknameHistory: [...account.nicknameHistory || [], { from: account.name, to: target.name, at, backup }],
+		};
+		for (const table of [value.sessions, value.recoveries, value.grants]) {
+			for (const [key, entry] of Object.entries(table)) {
+				if (entry.id === source || entry.id === target.id) delete table[key];
+			}
+		}
+		if (Buffer.byteLength(JSON.stringify(value)) > 2 * 1024 * 1024) {
+			throw new AccountError(503, 'Registro de contas cheio.');
+		}
+		try {
+			await store.write(value, etag);
+		} catch (error: any) {
+			// A timeout can happen after R2 saved the new identity. Verify before reporting failure.
+			const persisted = await store.read().catch(() => null);
+			if (persisted?.value.accounts[target.id]?.nicknameHistory?.at(-1)?.backup !== backup) {
+				if ([409, 412].includes(error.$metadata?.httpStatusCode)) {
+					throw new AccountError(409, 'O registro mudou. Faça uma nova conferência.');
+				}
+				throw new AccountError(503, 'Não foi possível confirmar a alteração. Consulte a conta antes de tentar novamente.');
+			}
+		}
+		this.memberCache = undefined;
+		revokeLive(source);
+		if (target.id !== source) revokeLive(target.id);
+		return { nickname: target.name, id: target.id, at };
+	}
+
 	async admin(action: string, names: unknown, regions?: unknown) {
 		if (action === 'preview-userr360-migration') {
 			// The ordinary read path backfills legacy dates. A preview must never write to R2.
@@ -575,7 +695,7 @@ export class CopaAccounts {
 			for (const user of users) {
 				const account = Object.hasOwn(value.accounts, user.id) ? value.accounts[user.id] : undefined;
 				if (action === 'reserve') {
-					if (!account)
+					if (!account && !priorNicknameOwner(value, user.id))
 						value.accounts[user.id] = { name: user.name, password: null };
 				} else if (action === 'release') {
 					if (account?.password)
@@ -686,11 +806,10 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 		void (async () => {
 			try {
 				const version = new URLSearchParams(req.url?.split('?')[1]).get('v');
-				if (!version || !/^[a-zA-Z0-9_-]{43}$/.test(version) ||
-					!(await service.publicMembers()).some(member => member.id === photo[1] && member.photoVersion === version)) {
-					return reply(404, {});
-				}
-				const bytes = await readCopaPhoto(photo[1], version);
+				if (!version || !/^[a-zA-Z0-9_-]{43}$/.test(version)) return reply(404, {});
+				const storageId = await service.photoStorageId(photo[1], version);
+				if (!storageId) return reply(404, {});
+				const bytes = await readCopaPhoto(storageId, version);
 				res.setHeader('Cache-Control', 'public, max-age=10');
 				if (!bytes) return reply(404, {});
 				res.setHeader('Content-Type', 'image/jpeg');
@@ -702,7 +821,8 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 		return true;
 	}
 	if (Config.copaRinhaSingleFormat && req.method === 'GET' && allowed && path === '/copa-rinha/accounts/tournaments') {
-		void Promise.all([copaTournaments.list(), service.publicMembers()]).then(([tournaments, members]) => {
+		void service.nicknameAliases().then(aliases =>
+			Promise.all([copaTournaments.list(aliases), service.publicMembers()])).then(([tournaments, members]) => {
 			reply(200, { tournaments, members });
 		}, () => reply(503, { error: 'Torneios temporariamente indisponíveis.' }));
 		return true;
@@ -748,11 +868,19 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					const key = process.env.COPA_RINHA_ADMIN_KEY;
 					if (!key || key.length < 43 || !token || !timingSafeEqual(Buffer.from(hash(key)), Buffer.from(hash(token))))
 						throw new AccountError(403, 'Acesso administrativo negado.');
-					if (data.action === 'tournaments-auth') {
+					if (data.action === 'preview-nickname' || data.action === 'change-nickname') {
+						if (data.action === 'change-nickname' && typeof data.confirmation !== 'string') {
+							throw new AccountError(400, 'Confirmação obrigatória.');
+						}
+						result = await service.changeNickname({
+							source: data.source, nickname: data.nickname,
+							confirmation: data.action === 'change-nickname' ? data.confirmation : undefined,
+						});
+					} else if (data.action === 'tournaments-auth') {
 						result = { authorized: true };
 					} else if (data.action === 'save-tournament') {
 						result = await copaTournaments.save(data.tournament, async () =>
-							new Set((await service.publicMembers()).map(member => member.id)));
+							new Set((await service.publicMembers()).map(member => member.id)), await service.nicknameAliases());
 					} else if (data.action === 'get-trainer' || data.action === 'save-trainer') {
 						result = await service.admin(data.action, data.name, data.profile);
 					} else {
@@ -762,7 +890,8 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					result = await service.grant(token, data.challenge);
 				else if (action === 'profile') {
 					const { id } = nameOf(data.name);
-					const member = (await service.publicMembers()).find(entry => entry.id === id);
+					const current = (await service.nicknameAliases()).get(id) || id;
+					const member = (await service.publicMembers()).find(entry => entry.id === current);
 					result = { member: member || null };
 				} else if (action === 'trainer') {
 					result = { trainer: await service.trainer(data.name) };

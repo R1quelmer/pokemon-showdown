@@ -1,3 +1,4 @@
+import { copaAccounts } from './copa-accounts';
 /** Private R2 storage for completed Copa Rinha battles. */
 import { randomBytes } from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
@@ -199,7 +200,16 @@ export function handleReplayRequest(req: IncomingMessage, res: ServerResponse, s
 			try {
 				const target = store || r2Storage();
 				if (!target.list) throw new Error('Index unavailable');
-				reply(200, await target.list({ player, cursor }));
+				let current = player;
+				let previousPlayers: string[] | undefined;
+				if (player && !store && Config.copaRinhaSingleFormat) {
+					const aliases = await copaAccounts.nicknameAliases();
+					current = aliases.get(player) || player;
+					previousPlayers = [...aliases].filter(([, id]) => id === current).map(([id]) => id);
+				}
+				reply(200, await target.list({
+					player: current, cursor, ...(previousPlayers?.length ? { previousPlayers } : {}),
+				}));
 			} catch { reply(503, { error: 'Central temporariamente indisponível' }); }
 		})();
 		return true;

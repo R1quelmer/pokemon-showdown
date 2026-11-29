@@ -667,7 +667,7 @@ export class User extends Chat.MessageContext {
 					users.get(userid)?.autoconfirmed || Users.isTrusted(userid)) return null;
 				this.copaAccountId = userid;
 				Object.assign(connection, { copaSession: grant });
-				if (grant.avatar && Users.Avatars?.canUse(userid, grant.avatar)) {
+				if (grant.avatar && [userid, ...grant.previousNicknameIds].some(id => Users.Avatars?.canUse(id as ID, grant.avatar!))) {
 					this.avatar = grant.avatar;
 					const existing = users.get(userid);
 					if (existing?.copaAccountId === userid) existing.avatar = grant.avatar;
