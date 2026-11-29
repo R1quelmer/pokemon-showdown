@@ -75,6 +75,48 @@ describe('Copa private accounts', () => {
 		assert.equal((await service.authenticate('login', 'Userr_360', password)).name, 'Userr_360');
 	});
 
+	it('backs up a confirmed deletion and only releases an unreferenced identifier for rename', async () => {
+		const store = fixture();
+		const service = new CopaAccounts(store);
+		const original = await service.authenticate('register', 'Don Guilherme', password);
+		const duplicate = await service.authenticate('register', 'Userr360', password + ' duplicate');
+		await service.grant(duplicate.token, challenge);
+		const originalBefore = structuredClone(store.value().accounts.donguilherme);
+		const duplicateBefore = structuredClone(store.value().accounts.userr360);
+		let linked = true;
+		store.hasNicknameReferences = async ids => linked && ids.has('userr360');
+		const selection = { source: 'Userr360' };
+		assert.equal((await service.deleteAccount(selection)).confirmation, null);
+		linked = false;
+		const { confirmation } = await service.deleteAccount(selection);
+		const selected = { ...selection, confirmation, nickname: 'Userr360' };
+		await assert.rejects(service.deleteAccount({ ...selected, nickname: 'Userr_360' }), { status: 409 });
+		await assert.rejects(service.deleteAccount({ ...selected, source: 'Don Guilherme' }), { status: 409 });
+		await assert.rejects(service.deleteAccount(selected), { status: 503 });
+		store.backupNickname = async () => { throw Error('Backup not verified'); };
+		await assert.rejects(service.deleteAccount(selected), /Backup not verified/);
+		assert.deepEqual(store.value().accounts.userr360, duplicateBefore);
+		const backups = [];
+		store.backupNickname = async (key, value) => backups.push({ key, value: structuredClone(value) });
+		await service.deleteAccount(selected);
+		assert.equal(store.value().accounts.userr360, undefined);
+		assert.deepEqual(store.value().accounts.donguilherme, originalBefore);
+		assert.deepEqual(backups[0].value.account, duplicateBefore);
+		assert.match(backups[0].key, /private\/deletion-backups\/userr360/);
+		await assert.rejects(service.grant(duplicate.token, challenge), { status: 401 });
+		await assert.rejects(service.consume(challenge.split('|')[1], 'userr360'), { status: 401 });
+		await assert.rejects(service.authenticate('register', 'Userr360', password), { status: 409 });
+		assert.equal(await service.protectedName('userr360'), true);
+		const rename = { source: original.name, nickname: 'Userr_360' };
+		linked = true;
+		await assert.rejects(service.changeNickname(rename), { status: 409 });
+		linked = false;
+		const preview = await service.changeNickname(rename);
+		await service.changeNickname({ ...rename, confirmation: preview.confirmation });
+		await assert.rejects(service.grant(duplicate.token, challenge), { status: 401 });
+		assert.equal((await service.authenticate('login', 'Userr_360', password)).name, 'Userr_360');
+	});
+
 	it('persists nickname colors and derives gold from all ten regions', async () => {
 		const store = fixture();
 		const service = new CopaAccounts(store);
@@ -369,6 +411,8 @@ describe('Copa private accounts', () => {
 		try {
 			const denied = await request('admin', { action: 'list' });
 			assert.equal((await request('admin', { action: 'preview-userr360-migration' })).status, 403);
+			assert.equal((await request('admin', { action: 'preview-delete-account' })).status, 403);
+			assert.equal((await request('admin', { action: 'delete-account' })).status, 403);
 			assert.equal(denied.status, 403);
 			assert.equal((await request('admin', {
 				action: 'award-badge', names: ['Riquelme'], regions: ['Kanto', 'Johto'],

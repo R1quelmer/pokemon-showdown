@@ -211,6 +211,14 @@ export class CopaTournaments {
 		return (await this.cache.result).value.tournaments.map(entry => resolveParticipants(entry, aliases));
 	}
 
+	async hasParticipantReferences(ids: ReadonlySet<string>) {
+		const { value } = await this.store.read();
+		return value.tournaments.some(tournament =>
+			[...tournament.direct, ...tournament.bracket].some(match =>
+				match.players.some(player => ids.has(player)) || ids.has(match.winner)) ||
+			tournament.qualified.some(player => ids.has(player)) || tournament.tieOrder.some(player => ids.has(player)));
+	}
+
 	async save(
 		input: unknown, getRegistered: () => Promise<ReadonlySet<string>>, aliases: ReadonlyMap<string, string> = new Map()
 	) {

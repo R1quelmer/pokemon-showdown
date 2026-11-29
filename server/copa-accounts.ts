@@ -1,7 +1,7 @@
 /** Copa-only accounts. Passwords/tokens never enter Showdown chat or its assertion namespace. */
 import { randomBytes, createHash, scrypt as derive, timingSafeEqual } from 'crypto';
 import type { IncomingMessage, ServerResponse } from 'http';
-import { S3Client, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, PutObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { Dex } from '../sim/dex';
 import { CLIENT } from './copa-replays';
 import { copaTournaments, maxCopaPhotoSize, readCopaPhoto, writeCopaPhoto } from './copa-tournaments';
@@ -80,6 +80,7 @@ interface Grant extends Session {
 }
 interface Registry {
 	version: 1;
+	deletedNicknames?: Record<string, { backup: string, released: boolean }>;
 	accounts: Record<string, Account>;
 	sessions: Record<string, Session>;
 	grants: Record<string, Grant>;
@@ -92,6 +93,7 @@ export interface AccountStore {
 	}>;
 	write(value: Registry, etag?: string): Promise<void>;
 	backupNickname?(key: string, snapshot: unknown): Promise<void>;
+	hasNicknameReferences?(ids: ReadonlySet<string>): Promise<boolean>;
 }
 export class AccountError extends Error {
 	status: number;
@@ -132,6 +134,16 @@ function storage(): AccountStore {
 					return { value: emptyRegistry() };
 				throw new AccountError(503, 'Contas temporariamente indisponíveis.');
 			}
+		},
+		async hasNicknameReferences(ids) {
+			if (await copaTournaments.hasParticipantReferences(ids)) return true;
+			for (const id of ids) {
+				const result = await client.send(new ListObjectsV2Command({
+					Bucket: bucket, Prefix: `replay-index/v1/player/${id}/`, MaxKeys: 1,
+				}));
+				if (result.Contents?.length || result.IsTruncated) return true;
+			}
+			return false;
 		},
 		async backupNickname(Key, snapshot) {
 			const Body = JSON.stringify(snapshot);
@@ -494,7 +506,7 @@ export class CopaAccounts {
 			if (global.Users?.getExact(user.id)?.connected) throw new AccountError(409, 'Nickname em uso.');
 			const encoded = await passwordHash(password);
 			return this.change(value => {
-				if (Object.hasOwn(value.accounts, user.id) || priorNicknameOwner(value, user.id))
+				if (Object.hasOwn(value.accounts, user.id) || value.deletedNicknames?.[user.id] || priorNicknameOwner(value, user.id))
 					throw new AccountError(409, 'Nickname registrado ou reservado.');
 				if (Object.keys(value.accounts).length >= 1000)
 					throw new AccountError(503, 'Limite de contas atingido.');
@@ -543,7 +555,7 @@ export class CopaAccounts {
 	}
 	async protectedName(id: string) {
 		const { value } = await this.read();
-		return Object.hasOwn(value.accounts, id) || !!priorNicknameOwner(value, id);
+		return Object.hasOwn(value.accounts, id) || !!value.deletedNicknames?.[id] || !!priorNicknameOwner(value, id);
 	}
 	async nicknameAliases() {
 		const members = this.publicMembers();
@@ -583,6 +595,11 @@ export class CopaAccounts {
 		if (account.name === target.name) throw new AccountError(409, 'O nickname já é o atual.');
 		if (target.id !== source) {
 			const owner = priorNicknameOwner(value, target.id);
+			const deleted = value.deletedNicknames?.[target.id];
+			if (deleted && (!deleted.released || !store.hasNicknameReferences ||
+				await store.hasNicknameReferences(new Set([target.id])))) {
+				throw new AccountError(409, 'O identificador de destino está protegido por referências históricas.');
+			}
 			if (Object.hasOwn(value.accounts, target.id) || owner && owner !== source ||
 				global.Users?.getExact(target.id)?.connected || global.Users?.isTrusted(target.id as ID)) {
 				throw new AccountError(409, 'O identificador de destino pertence a outra conta, está reservado ou em uso.');
@@ -613,6 +630,7 @@ export class CopaAccounts {
 		if (source !== target.id) previousIds.add(source);
 		previousIds.delete(target.id);
 		delete value.accounts[source];
+		if (value.deletedNicknames) delete value.deletedNicknames[target.id];
 		value.accounts[target.id] = {
 			...account, name: target.name, previousNicknameIds: [...previousIds],
 			photoStorageId: account.photoStorageId || source,
@@ -642,6 +660,72 @@ export class CopaAccounts {
 		revokeLive(source);
 		if (target.id !== source) revokeLive(target.id);
 		return { nickname: target.name, id: target.id, at };
+	}
+
+	async deleteAccount(input: { source?: unknown, confirmation?: unknown, nickname?: unknown }) {
+		const { id } = nameOf(input.source);
+		const store = this.source || storage();
+		const { value, etag } = await store.read();
+		const account = value.accounts[id];
+		if (!account?.password) throw new AccountError(404, 'Conta cadastrada não encontrada.');
+		const ids = new Set([id, ...account.previousNicknameIds || []]);
+		const confirmation = hash(JSON.stringify(['delete-account', id, account]));
+		const hasHistory = !!account.battleStats?.total ||
+			!store.hasNicknameReferences || await store.hasNicknameReferences(ids);
+		const inUse = [...ids].some(current => global.Users?.isTrusted(current as ID) ||
+			global.Users?.getExact(current)?.games.size);
+		const reason = hasHistory ? 'A conta está vinculada a torneios ou ao histórico de batalhas.' :
+			inUse ? 'A conta está protegida ou ainda tem partidas em andamento.' : null;
+		if (input.confirmation === undefined) {
+			return {
+				id, current: account.name, registeredAt: account.registeredAt ?? null, disabled: !!account.disabled,
+				avatar: account.avatar ?? null, partner: account.partner ?? null, badges: account.badges || [],
+				hasPhoto: !!account.photoVersion, reason, confirmation: reason ? null : confirmation,
+				sessions: Object.values(value.sessions).filter(session =>
+					session.id === id && session.expires > this.now()).length,
+			};
+		}
+		if (confirmation !== input.confirmation || input.nickname !== account.name) {
+			throw new AccountError(409, 'Seleção ou nickname de confirmação inválido. Confira a conta novamente.');
+		}
+		if (reason) throw new AccountError(409, reason);
+		if (!etag || !store.backupNickname) throw new AccountError(503, 'Backup indisponível.');
+		const at = new Date(this.now()).toISOString();
+		const backup = `copa-accounts/private/deletion-backups/${id}/${secret()}.json`;
+		const photo = account.photoVersion ? await readCopaPhoto(account.photoStorageId || id, account.photoVersion) : null;
+		if (account.photoVersion && !photo) throw new AccountError(503, 'A foto da conta não pôde ser verificada.');
+		await store.backupNickname(backup, {
+			id, at, account, photo: photo ? Buffer.from(photo).toString('base64') : null,
+		});
+		if (await store.hasNicknameReferences!(ids)) {
+			throw new AccountError(409, 'Foram encontradas novas referências. A conta foi preservada.');
+		}
+
+		delete value.accounts[id];
+		const deleted = value.deletedNicknames ||= {};
+		for (const current of ids) deleted[current] = { backup, released: current === id };
+		for (const table of [value.sessions, value.recoveries, value.grants]) {
+			for (const [key, entry] of Object.entries(table)) {
+				if (ids.has(entry.id)) delete table[key];
+			}
+		}
+		if (Buffer.byteLength(JSON.stringify(value)) > 2 * 1024 * 1024) {
+			throw new AccountError(503, 'Registro de contas cheio.');
+		}
+		try {
+			await store.write(value, etag);
+		} catch (error: any) {
+			const persisted = await store.read().catch(() => null);
+			if (persisted?.value.deletedNicknames?.[id]?.backup !== backup) {
+				if ([409, 412].includes(error.$metadata?.httpStatusCode)) {
+					throw new AccountError(409, 'O registro mudou. Faça uma nova conferência.');
+				}
+				throw new AccountError(503, 'Não foi possível confirmar a exclusão. Consulte a conta antes de tentar novamente.');
+			}
+		}
+		this.memberCache = undefined;
+		for (const current of ids) revokeLive(current);
+		return { id, deleted: true };
 	}
 
 	async admin(action: string, names: unknown, regions?: unknown) {
@@ -695,7 +779,7 @@ export class CopaAccounts {
 			for (const user of users) {
 				const account = Object.hasOwn(value.accounts, user.id) ? value.accounts[user.id] : undefined;
 				if (action === 'reserve') {
-					if (!account && !priorNicknameOwner(value, user.id))
+					if (!account && !value.deletedNicknames?.[user.id] && !priorNicknameOwner(value, user.id))
 						value.accounts[user.id] = { name: user.name, password: null };
 				} else if (action === 'release') {
 					if (account?.password)
@@ -868,7 +952,15 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					const key = process.env.COPA_RINHA_ADMIN_KEY;
 					if (!key || key.length < 43 || !token || !timingSafeEqual(Buffer.from(hash(key)), Buffer.from(hash(token))))
 						throw new AccountError(403, 'Acesso administrativo negado.');
-					if (data.action === 'preview-nickname' || data.action === 'change-nickname') {
+					if (data.action === 'preview-delete-account' || data.action === 'delete-account') {
+						if (data.action === 'delete-account' && typeof data.confirmation !== 'string') {
+							throw new AccountError(400, 'Confirmação obrigatória.');
+						}
+						result = await service.deleteAccount({
+							source: data.source, nickname: data.nickname,
+							confirmation: data.action === 'delete-account' ? data.confirmation : undefined,
+						});
+					} else if (data.action === 'preview-nickname' || data.action === 'change-nickname') {
 						if (data.action === 'change-nickname' && typeof data.confirmation !== 'string') {
 							throw new AccountError(400, 'Confirmação obrigatória.');
 						}
