@@ -6,6 +6,10 @@ import { Dex } from '../sim/dex';
 import { CLIENT } from './copa-replays';
 import { copaTournaments, maxCopaPhotoSize, readCopaPhoto, writeCopaPhoto } from './copa-tournaments';
 import { createCopaHistoryStorage, mutateCopaHistory, prepareCopaCampaign, type CopaHistoryStorage } from './copa-history';
+import {
+	COPA_AVATAR_FILE, COPA_AVATAR_ID, COPA_AVATAR_SIZE, copaAvatarFile, copaAvatarObject, prepareCopaAvatar,
+	type CopaAvatarEntry,
+} from './copa-avatar-catalog';
 const scrypt = (password: string, salt: string) => new Promise<Buffer>((resolve, reject) => {
 	derive(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 }, (error, value) => {
 		if (error)
@@ -84,6 +88,7 @@ interface Grant extends Session {
 }
 interface Registry {
 	version: 1;
+	avatars?: Record<string, CopaAvatarEntry>;
 	deletedNicknames?: Record<string, { backup: string, released: boolean }>;
 	accounts: Record<string, Account>;
 	sessions: Record<string, Session>;
@@ -92,6 +97,8 @@ interface Registry {
 }
 export interface AccountStore {
 	history?: CopaHistoryStorage;
+	putAvatar?(key: string, bytes: Buffer): Promise<void>;
+	getAvatar?(key: string): Promise<Uint8Array | null>;
 	read(): Promise<{
 		value: Registry,
 		etag?: string,
@@ -123,6 +130,20 @@ function storage(): AccountStore {
 		credentials: { accessKeyId, secretAccessKey }, forcePathStyle: true });
 	return (store = {
 		history: createCopaHistoryStorage(client, bucket),
+		async putAvatar(Key, Body) {
+			await client.send(new PutObjectCommand({ Bucket: bucket, Key, Body, ContentType: 'image/png' }));
+		},
+		async getAvatar(Key) {
+			try {
+				const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key }));
+				if (!result.Body || (result.ContentLength || 0) > COPA_AVATAR_SIZE) return null;
+				const bytes = await result.Body.transformToByteArray();
+				return bytes.length <= COPA_AVATAR_SIZE ? bytes : null;
+			} catch (error: any) {
+				if (error.$metadata?.httpStatusCode === 404) return null;
+				throw error;
+			}
+		},
 		async read() {
 			try {
 				const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: registryKey }));
@@ -360,6 +381,118 @@ export class CopaAccounts {
 		this.memberCache = { expires: this.now() + 30000, result, aliases, photos };
 		return result;
 	}
+	private avatarCache?: { expires: number, entries: Promise<Record<string, CopaAvatarEntry>> };
+	private avatarImages = new Map<string, Promise<Uint8Array | null>>();
+
+	private catalog() {
+		if (this.avatarCache && this.avatarCache.expires > this.now()) return this.avatarCache.entries;
+		const entries = (this.source || storage()).read().then(({ value }) => value.avatars || {});
+		this.avatarCache = { expires: this.now() + 15000, entries };
+		return entries.catch(error => {
+			if (this.avatarCache?.entries === entries) this.avatarCache = undefined;
+			throw error;
+		});
+	}
+
+	async catalogAvatarNames() {
+		return Object.entries(await this.catalog()).filter(([, entry]) => !entry.retired).map(([id]) => copaAvatarFile(id));
+	}
+
+	async catalogAvatar(choice: string) {
+		const id = COPA_AVATAR_FILE.exec(choice)?.[1] || choice;
+		if (!COPA_AVATAR_ID.test(id)) return null;
+		const entries = await this.catalog();
+		return Object.hasOwn(entries, id) && !entries[id].retired ? copaAvatarFile(id) : null;
+	}
+
+	async publicAvatar(id: string, revision?: string) {
+		const entries = await this.catalog();
+		const entry = Object.hasOwn(entries, id) ? entries[id] : undefined;
+		if (!entry || (revision && entry.revision !== revision)) return null;
+		return entry;
+	}
+
+	readCatalogAvatar(id: string, revision: string) {
+		const key = copaAvatarObject(id, revision);
+		const cached = this.avatarImages.get(key);
+		if (cached) return cached;
+		if (this.avatarImages.size >= 64) this.avatarImages.delete(this.avatarImages.keys().next().value!);
+		const load = (this.source || storage()).getAvatar?.(key) || Promise.resolve(null);
+		const pending = load.then(bytes => {
+			if (!bytes && this.avatarImages.get(key) === pending) this.avatarImages.delete(key);
+			return bytes;
+		}, error => {
+			if (this.avatarImages.get(key) === pending) this.avatarImages.delete(key);
+			throw error;
+		});
+		this.avatarImages.set(key, pending);
+		return pending;
+	}
+
+	async manageAvatars(action: string, data: {
+		id?: unknown, name?: unknown, image?: unknown, revision?: unknown, currentName?: unknown,
+	}) {
+		const source = this.source || storage();
+		if (action === 'list-avatars') {
+			const { value } = await source.read();
+			const avatars = Object.entries(value.avatars || {}).filter(([, entry]) => !entry.retired).map(([id, entry]) => ({
+				id, name: entry.name, revision: entry.revision,
+				inUse: Object.values(value.accounts).filter(account => account.avatar === copaAvatarFile(id)).length,
+			}));
+			return { avatars };
+		}
+		const { id, revision, currentName } = data;
+		if (typeof id !== 'string' || !COPA_AVATAR_ID.test(id) || id === 'oguri-cap' ||
+			['constructor', 'prototype'].includes(id)) {
+			throw new AccountError(400, 'Use até 32 letras minúsculas, números ou hífens em um identificador disponível.');
+		}
+		const inspect = (value: Registry) => {
+			const entries = value.avatars ||= {};
+			const current = Object.hasOwn(entries, id) ? entries[id] : undefined;
+			if (action === 'create-avatar') {
+				if (current) throw new AccountError(409, 'Este identificador já está reservado.');
+			} else {
+				if (!current || current.retired) throw new AccountError(404, 'Avatar não encontrado.');
+				if (current.revision !== revision || current.name !== currentName) {
+					throw new AccountError(409, 'O avatar mudou. Atualize o catálogo.');
+				}
+			}
+			return { entries, current };
+		};
+		if (action === 'delete-avatar') {
+			await this.change(value => {
+				const { current } = inspect(value);
+				if (Object.values(value.accounts).some(account => account.avatar === copaAvatarFile(id))) {
+					throw new AccountError(409, 'Este avatar está em uso e não pode ser excluído.');
+				}
+				// Keep saved battle and replay identifiers resolvable.
+				current!.retired = true;
+			}, false, false);
+			this.avatarCache = undefined;
+			return { success: true };
+		}
+		if (typeof data.name !== 'string' || !data.name.trim() || data.name.trim().length > 60 ||
+			[...data.name].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) throw new AccountError(400, 'Informe um nome com até 60 caracteres.');
+		const name = data.name.trim();
+		inspect((await source.read()).value);
+		let image: ReturnType<typeof prepareCopaAvatar> | undefined;
+		if (data.image !== undefined || action === 'create-avatar') {
+			try {
+				image = prepareCopaAvatar(data.image);
+			} catch (error) {
+				throw new AccountError(400, (error as Error).message);
+			}
+			if (!source.putAvatar) throw new AccountError(503, 'Armazenamento de avatares indisponível.');
+			await source.putAvatar(copaAvatarObject(id, image.revision), image.png);
+		}
+		await this.change(value => {
+			const { entries, current } = inspect(value);
+			entries[id] = image ? { name, revision: image.revision, crop: image.crop } : { ...current!, name };
+		}, false, false);
+		this.avatarCache = undefined;
+		return { success: true };
+	}
+
 	async setAvatar(proof: Grant, avatar: string) {
 		await this.change(value => {
 			const session = value.sessions[proof.session];
@@ -367,6 +500,10 @@ export class CopaAccounts {
 			if (session?.id !== proof.id || session.expires <= this.now() || proof.expires <= this.now() ||
 				!account?.password || account.disabled) {
 				throw new AccountError(401, 'Sessão inválida ou expirada.');
+			}
+			const custom = COPA_AVATAR_FILE.exec(avatar)?.[1];
+			if (custom && (!Object.hasOwn(value.avatars || {}, custom) || value.avatars![custom].retired)) {
+				throw new AccountError(400, 'Avatar indisponível.');
 			}
 			account.avatar = avatar;
 		}, true);
@@ -474,8 +611,10 @@ export class CopaAccounts {
 		}
 		const partner = cosmetics?.partner == null ? undefined : profilePartner(cosmetics.partner);
 		const color = cosmetics?.nicknameColor === undefined ? undefined : nicknameColor(cosmetics.nicknameColor);
-		const selectedAvatar = (account: Account, id: string) => {
+		const selectedAvatar = (value: Registry, account: Account, id: string) => {
 			if (avatar === undefined) return;
+			const custom = COPA_AVATAR_FILE.exec(avatar)?.[1];
+			if (custom && Object.hasOwn(value.avatars || {}, custom) && !value.avatars![custom].retired) return avatar;
 			for (const candidate of [id, ...account.previousNicknameIds || []]) {
 				const allowed = global.Users?.Avatars?.canUse(candidate as ID, avatar);
 				if (allowed) return allowed;
@@ -488,7 +627,7 @@ export class CopaAccounts {
 			const { value } = await this.read();
 			const session = this.session(value, token);
 			const account = value.accounts[session.id];
-			selectedAvatar(account, session.id);
+			selectedAvatar(value, account, session.id);
 			storageId = account.photoStorageId || session.id;
 			// Stage an immutable object before publishing its reference with the card.
 			await writeCopaPhoto(storageId, version, bytes);
@@ -502,7 +641,7 @@ export class CopaAccounts {
 			if (storageId && storageId !== currentStorageId) {
 				throw new AccountError(409, 'A conta foi alterada. Tente novamente.');
 			}
-			const nextAvatar = selectedAvatar(account, session.id);
+			const nextAvatar = selectedAvatar(value, account, session.id);
 			if (nextAvatar) account.avatar = nextAvatar;
 			if (cosmetics?.partner !== undefined) account.partner = partner;
 			if (cosmetics?.nicknameColor !== undefined) account.nicknameColor = color;
@@ -658,6 +797,10 @@ export class CopaAccounts {
 			return {
 				id, session: grant.session, expires: value.sessions[grant.session].expires, avatar: value.accounts[id]?.avatar,
 				previousNicknameIds: value.accounts[id]?.previousNicknameIds || [],
+				catalogAvatar: (() => {
+					const custom = COPA_AVATAR_FILE.exec(value.accounts[id]?.avatar || '')?.[1];
+					return !!(custom && Object.hasOwn(value.avatars || {}, custom) && !value.avatars![custom].retired);
+				})(),
 			};
 		});
 	}
@@ -1032,6 +1175,29 @@ function allow(key: string, max: number) {
 }
 export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, service = copaAccounts): boolean {
 	const path = (req.url || '').split('?')[0];
+	const avatar = /^\/avatars\/(copa-avatar-[a-z0-9][a-z0-9-]{0,31}\.png)$/.exec(path);
+	if (Config.copaRinhaSingleFormat && req.method === 'GET' && avatar) {
+		const id = COPA_AVATAR_FILE.exec(avatar[1])![1];
+		const params = new URLSearchParams(req.url?.split('?')[1]);
+		res.setHeader('X-Content-Type-Options', 'nosniff');
+		res.setHeader('Access-Control-Allow-Origin', '*');
+		void (async () => {
+			try {
+				const entry = await service.publicAvatar(id, params.get('v') || undefined);
+				const crop = params.get('crop') === '1';
+				if (!entry) return res.writeHead(404, { 'Cache-Control': 'no-store' }).end();
+				const etag = `"${entry.revision}${crop ? '-crop' : ''}"`;
+				const headers = { 'Cache-Control': 'public, max-age=60', ETag: etag };
+				if (req.headers['if-none-match'] === etag) return res.writeHead(304, headers).end();
+				const body = crop ? JSON.stringify(entry.crop) : await service.readCatalogAvatar(id, entry.revision);
+				if (!body) return res.writeHead(404, { 'Cache-Control': 'no-store' }).end();
+				res.writeHead(200, { ...headers, 'Content-Type': crop ? 'application/json' : 'image/png' }).end(body);
+			} catch {
+				res.writeHead(503, { 'Cache-Control': 'no-store' }).end();
+			}
+		})();
+		return true;
+	}
 	if (!path.startsWith('/copa-rinha/accounts/'))
 		return false;
 	res.setHeader('Cache-Control', 'no-store');
@@ -1092,7 +1258,7 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 	req.setEncoding('utf8');
 	const bodyLimit = path === '/copa-rinha/accounts/photo' ? 176000 :
 		path === '/copa-rinha/accounts/save-profile' ? 185000 :
-		path === '/copa-rinha/accounts/admin' ? 16384 :
+		path === '/copa-rinha/accounts/admin' ? 70000 :
 		path === '/copa-rinha/accounts/edit-trainer' ? 10240 : 8192;
 	let body = '', oversized = false;
 	req.on('data', chunk => {
@@ -1143,6 +1309,8 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 							source: data.source, nickname: data.nickname,
 							confirmation: data.action === 'change-nickname' ? data.confirmation : undefined,
 						});
+					} else if (['list-avatars', 'create-avatar', 'update-avatar', 'delete-avatar'].includes(data.action)) {
+						result = await service.manageAvatars(data.action, data);
 					} else if (data.action === 'tournaments-auth') {
 						result = { authorized: true };
 					} else if (data.action === 'save-tournament') {

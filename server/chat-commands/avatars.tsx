@@ -96,6 +96,9 @@ export const Avatars = new class {
 		saveCustomAvatars(instant);
 	}
 	src(avatar: AvatarID) {
+		if (Config.copaRinhaSingleFormat && /^copa-avatar-[a-z0-9][a-z0-9-]{0,31}\.png$/.test(avatar)) {
+			return `https://copa-rinha-showdown.onrender.com/avatars/${avatar}`;
+		}
 		if (Config.copaRinhaSingleFormat && avatar === COPA_AVATAR) {
 			return `${COPA_CLIENT}/assets/copa-rinha/avatars/${COPA_AVATAR}.png`;
 		}
@@ -717,10 +720,11 @@ for (const avatar of OFFICIAL_AVATARS_FLAMIBANE) OFFICIAL_AVATARS.add(avatar);
 for (const avatar of OFFICIAL_AVATARS_RADU) OFFICIAL_AVATARS.add(avatar);
 
 export const crqHandlers: { [k: string]: Chat.CRQHandler } = {
-	copaavatars(target, user, trustable) {
+	async copaavatars(target, user, trustable) {
 		if (!Config.copaRinhaSingleFormat || !trustable || !user.named || target.trim()) return null;
 		const names = new Set(OFFICIAL_AVATARS);
 		names.add(COPA_AVATAR);
+		for (const avatar of await copaAccounts.catalogAvatarNames().catch(() => [])) names.add(avatar);
 		for (const id of [user.id, ...user.previousIDs]) {
 			for (const avatar of customAvatars[id]?.allowed || []) {
 				if (avatar && Avatars.userCanUse(user, avatar) === avatar) names.add(avatar);
@@ -734,7 +738,10 @@ export const commands: Chat.ChatCommands = {
 	async avatar(target, room, user, connection) {
 		if (!target) return this.parse(`${this.cmdToken}avatars`);
 		const [maybeAvatar, silent] = target.split(',');
-		const avatar = Avatars.userCanUse(user, maybeAvatar);
+		const proof = connection.copaSession;
+		const avatar = Avatars.userCanUse(user, maybeAvatar) ||
+			(Config.copaRinhaSingleFormat && proof && connection.hasCopaSession(user) ?
+				await copaAccounts.catalogAvatar(maybeAvatar.trim()).catch(() => null) : null);
 
 		if (!avatar) {
 			if (silent) return false;
@@ -743,7 +750,6 @@ export const commands: Chat.ChatCommands = {
 
 		this.runBroadcast();
 		if (!this.broadcasting) {
-			const proof = connection.copaSession;
 			if (proof && connection.hasCopaSession(user)) {
 				if (silent) return;
 				try {
@@ -755,7 +761,7 @@ export const commands: Chat.ChatCommands = {
 			}
 			user.avatar = avatar;
 			if (proof && connection.hasCopaSession(user)) user.update();
-			if (user.id in customAvatars && !avatar.endsWith('xmas')) {
+			if (user.id in customAvatars && !avatar.endsWith('xmas') && !avatar.startsWith('copa-avatar-')) {
 				Avatars.setDefault(user.id, avatar);
 			}
 		}
