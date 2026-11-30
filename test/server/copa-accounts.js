@@ -117,6 +117,47 @@ describe('Copa private accounts', () => {
 		assert.equal((await service.authenticate('login', 'Userr_360', password)).name, 'Userr_360');
 	});
 
+	it('validates personal campaign writes without modifying the competitive profile', async () => {
+		const { randomUUID } = require('node:crypto');
+		const store = fixture();
+		const stored = new Map();
+		store.history = {
+			async read(id) {
+				return structuredClone(stored.get(id) || { value: { version: 1, campaigns: [], sequence: {} } });
+			},
+			async write(id, value, etag) {
+				assert.equal(stored.get(id)?.etag, etag);
+				stored.set(id, { value: structuredClone(value), etag: randomUUID() });
+			},
+		};
+		const service = new CopaAccounts(store);
+		const member = await service.authenticate('register', 'Campaign Owner', password);
+		const visitor = await service.authenticate('register', 'History Viewer', password);
+		const team = [{ species: 'rotomwash', shiny: true, nickname: '  Choque  ', crop: { x: 0.4, y: 0.2, zoom: 2 } },
+			null, null, null, null, null];
+		const campaign = { id: randomUUID(), revision: '', game: 'legendsza', date: '2024-02-29', team };
+		await assert.rejects(service.editCampaignHistory(visitor.token, member.name, 'save', campaign), { status: 403 });
+		await assert.rejects(service.editCampaignHistory(member.token, member.name, 'save', { ...campaign, game: 'go' }),
+			{ status: 400 });
+		await assert.rejects(service.editCampaignHistory(member.token, member.name, 'save', {
+			...campaign, team: [{ ...team[0], crop: { x: 2, y: 0, zoom: 1 } }, ...team.slice(1)],
+		}), { status: 400 });
+		assert.equal(stored.size, 0);
+		const before = await service.trainer(member.name);
+		const [saved] = await service.editCampaignHistory(member.token, member.name, 'save', campaign);
+		assert.equal(saved.team[0].nickname, 'Choque');
+		assert.deepEqual(saved.team[0].crop, team[0].crop);
+		assert.deepEqual(await service.trainer(member.name), before);
+		assert.deepEqual(await new CopaAccounts(store).campaignHistory(member.name), [saved]);
+		assert.deepEqual(await service.editCampaignHistory(member.token, member.name, 'save', campaign), [saved]);
+		const [edited] = await service.editCampaignHistory(member.token, member.name, 'save', { ...saved, date: '' });
+		assert.equal(edited.number, saved.number);
+		await assert.rejects(service.editCampaignHistory(member.token, member.name, 'delete', saved), { status: 409 });
+		assert.deepEqual(await service.editCampaignHistory(member.token, member.name, 'delete', edited), []);
+		const [next] = await service.editCampaignHistory(member.token, member.name, 'save', { ...campaign, id: randomUUID() });
+		assert.equal(next.number, 2);
+	});
+
 	it('persists nickname colors and derives gold from all ten regions', async () => {
 		const store = fixture();
 		const service = new CopaAccounts(store);

@@ -5,6 +5,7 @@ import { S3Client, GetObjectCommand, PutObjectCommand, ListObjectsV2Command } fr
 import { Dex } from '../sim/dex';
 import { CLIENT } from './copa-replays';
 import { copaTournaments, maxCopaPhotoSize, readCopaPhoto, writeCopaPhoto } from './copa-tournaments';
+import { createCopaHistoryStorage, mutateCopaHistory, prepareCopaCampaign, type CopaHistoryStorage } from './copa-history';
 const scrypt = (password: string, salt: string) => new Promise<Buffer>((resolve, reject) => {
 	derive(password, salt, 64, { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 }, (error, value) => {
 		if (error)
@@ -32,6 +33,7 @@ interface TrainerCard extends TrainerCompetition {
 }
 interface BattleStats { total: number; wins: number; losses: number }
 interface Account {
+	campaignHistoryId?: string;
 	previousNicknameIds?: string[];
 	nicknameHistory?: { from: string, to: string, at: string, backup: string }[];
 	photoStorageId?: string;
@@ -87,6 +89,7 @@ interface Registry {
 	recoveries: Record<string, Session>;
 }
 export interface AccountStore {
+	history?: CopaHistoryStorage;
 	read(): Promise<{
 		value: Registry,
 		etag?: string,
@@ -117,6 +120,7 @@ function storage(): AccountStore {
 	const client = new S3Client({ region: 'auto', endpoint,
 		credentials: { accessKeyId, secretAccessKey }, forcePathStyle: true });
 	return (store = {
+		history: createCopaHistoryStorage(client, bucket),
 		async read() {
 			try {
 				const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: registryKey }));
@@ -388,6 +392,36 @@ export class CopaAccounts {
 				connection.user && connection.hasCopaSession(connection.user)) || false,
 		};
 	}
+	async campaignHistory(name: unknown) {
+		const id = nameOf(name).id;
+		const source = this.source || storage();
+		const { value } = await source.read();
+		const account = value.accounts[priorNicknameOwner(value, id) || id];
+		if (!account?.password || account.disabled) throw new AccountError(404, 'Perfil indisponível.');
+		if (!account.campaignHistoryId) return [];
+		if (!source.history) throw new AccountError(503, 'Histórico temporariamente indisponível.');
+		return (await source.history.read(account.campaignHistoryId)).value.campaigns;
+	}
+	async editCampaignHistory(token: unknown, name: unknown, action: unknown, input: unknown) {
+		const id = nameOf(name).id;
+		const source = this.source || storage();
+		const { value } = await source.read();
+		const authorize = (registry: Registry) => {
+			const session = this.session(registry, token);
+			if (session.id !== id) throw new AccountError(403, 'Só o proprietário pode editar este histórico.');
+			return registry.accounts[id];
+		};
+		const account = authorize(value);
+		const mutation = prepareCopaCampaign(action, input, profilePokemon);
+		if (!source.history) throw new AccountError(503, 'Histórico temporariamente indisponível.');
+		if (!account.campaignHistoryId && mutation.revision) throw new AccountError(409, 'Campanha não encontrada.');
+		// The private pointer survives renames and is never shared with a reused nickname.
+		const historyId = account.campaignHistoryId || await this.change(
+			registry => authorize(registry).campaignHistoryId ||= secret(), false, false
+		);
+		return mutateCopaHistory(source.history, historyId, mutation);
+	}
+
 	async setPhoto(token: unknown, input: unknown) {
 		const { value } = await this.read();
 		const session = this.session(value, token);
@@ -987,6 +1021,10 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					result = { member: member || null };
 				} else if (action === 'trainer') {
 					result = { trainer: await service.trainer(data.name) };
+				} else if (action === 'campaign-history') {
+					result = { campaigns: await service.campaignHistory(data.name) };
+				} else if (action === 'edit-campaign-history') {
+					result = { campaigns: await service.editCampaignHistory(token, data.name, data.action, data.campaign) };
 				} else if (action === 'photo') {
 					result = await service.setPhoto(token, data.photo);
 				} else if (action === 'nickname-color') {
