@@ -33,6 +33,8 @@ interface TrainerCompetition {
 	dreamTeam: (ProfilePokemon | null)[];
 }
 interface TrainerCard extends TrainerCompetition {
+	twitter?: string;
+	discord?: string;
 	bio: string;
 	banner: string;
 }
@@ -205,6 +207,14 @@ function priorNicknameOwner(value: Registry, id: string) {
 }
 function isProfileRegion(value: unknown): value is ProfileRegion {
 	return PROFILE_REGIONS.some(region => region === value);
+}
+function trainerHandle(value: unknown, pattern: RegExp, label: string) {
+	if (value === undefined) return undefined;
+	const handle = typeof value === 'string' ? value.trim().replace(/^@/, '') : null;
+	if (handle === null || (handle && !pattern.test(handle))) {
+		throw new AccountError(400, `Informe um nome de usuário válido para ${label}.`);
+	}
+	return handle;
 }
 function validTrainerBanner(value: unknown): value is string {
 	return typeof value === 'string' && value.length <= 6800 &&
@@ -601,10 +611,12 @@ export class CopaAccounts {
 	async setTrainer(token: unknown, input: unknown, photo?: unknown, cosmetics?: {
 		avatar?: unknown, partner?: unknown, nicknameColor?: unknown,
 	}) {
-		const data = input as Pick<TrainerCard, 'bio' | 'banner'> | undefined;
+		const data = input as Pick<TrainerCard, 'bio' | 'banner' | 'twitter' | 'discord'> | undefined;
 		if (typeof data?.bio !== 'string' || data.bio.length > 360 || !validTrainerBanner(data.banner)) {
 			throw new AccountError(400, 'Perfil inválido. Use uma imagem leve e até 360 caracteres na biografia.');
 		}
+		const twitter = trainerHandle(data.twitter, /^[a-zA-Z0-9_]{1,15}$/, 'Twitter/X');
+		const discord = trainerHandle(data.discord, /^(?!.*\.\.)[a-z0-9_.]{2,32}$/, 'Discord');
 		const bytes = photo === undefined || photo === null ? null : decodeCopaJpeg(photo, 600, 240);
 		if (bytes === false || (bytes && bytes.length > maxCopaPhotoSize)) {
 			throw new AccountError(400, 'Envie um JPEG de 600 × 240 pixels com até 128 KiB.');
@@ -652,6 +664,8 @@ export class CopaAccounts {
 			const card: TrainerCard = {
 				region: account.trainerCard?.region || '', dreamTeam: account.trainerCard?.dreamTeam || Array(6).fill(null),
 				bio: data.bio.trim(), banner: data.banner,
+				...((twitter ?? account.trainerCard?.twitter) ? { twitter: twitter ?? account.trainerCard?.twitter } : {}),
+				...((discord ?? account.trainerCard?.discord) ? { discord: discord ?? account.trainerCard?.discord } : {}),
 			};
 			const previous = account.photoVersion;
 			account.trainerCard = card;

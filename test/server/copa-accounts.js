@@ -275,6 +275,18 @@ describe('Copa private accounts', () => {
 		await service.recordTrainerBattle(players, '');
 		const profile = await new CopaAccounts(store).trainer('trainercard');
 		assert.deepEqual(profile.card, card);
+		await assert.rejects(service.setTrainer(token, { bio: card.bio, banner: card.banner, twitter: 'https://example.com' }),
+			{ status: 400 });
+		await service.setTrainer(token, { bio: card.bio, banner: card.banner, twitter: '@copa_teste', discord: '@copa.teste' });
+		const restarted = new CopaAccounts(store);
+		const socials = (await restarted.trainer('Trainer Card')).card;
+		assert.equal(socials.twitter, 'copa_teste');
+		assert.equal(socials.discord, 'copa.teste');
+		await restarted.setTrainer(token, { bio: card.bio, banner: card.banner, twitter: '' });
+		const after = (await restarted.trainer('Trainer Card')).card;
+		assert.equal(after.twitter, undefined);
+		assert.equal(after.discord, 'copa.teste');
+		await restarted.setTrainer(token, { bio: card.bio, banner: card.banner, discord: '' });
 		assert.deepEqual(profile.badges, ['Hisui']);
 		assert.deepEqual(profile.titles, competition.titles);
 		assert.deepEqual(profile.achievements, competition.achievements);
