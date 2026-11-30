@@ -40,6 +40,7 @@ interface Account {
 	photoStorageId?: string;
 	name: string;
 	password: string | null;
+	passwordReset?: string;
 	disabled?: boolean;
 	avatar?: string;
 	partner?: Partner;
@@ -592,7 +593,7 @@ export class CopaAccounts {
 		if (!session ||
 			session.expires <= this.now() ||
 			!value.accounts[session.id]?.password ||
-			value.accounts[session.id].disabled)
+			(value.accounts[session.id].disabled || value.accounts[session.id].passwordReset))
 			throw new AccountError(401, 'Sessão inválida ou expirada.');
 		return session;
 	}
@@ -624,8 +625,10 @@ export class CopaAccounts {
 		if (!await matches(password, account?.password || null) || !account || account.disabled)
 			throw new AccountError(401, 'Nickname ou senha incorretos.');
 		const expected = account.password;
+		if (account.passwordReset) throw new AccountError(401, 'Defina uma nova senha em Recuperação administrativa de conta.');
 		return this.change(current => {
-			if (current.accounts[user.id]?.password !== expected || current.accounts[user.id].disabled)
+			const latest = current.accounts[user.id];
+			if (latest?.password !== expected || latest.disabled || latest.passwordReset)
 				throw new AccountError(401, 'Nickname ou senha incorretos.');
 			return this.issue(current, user.id);
 		});
@@ -649,7 +652,7 @@ export class CopaAccounts {
 				grant.expires <= this.now() ||
 				!value.sessions[grant.session] ||
 				value.sessions[grant.session].expires <= this.now() ||
-				value.accounts[id]?.disabled)
+				value.accounts[id]?.disabled || value.accounts[id]?.passwordReset)
 				throw new AccountError(401, 'Identificação local inválida.');
 			delete value.grants[hash(challenge)];
 			return {
@@ -743,7 +746,12 @@ export class CopaAccounts {
 		};
 		for (const table of [value.sessions, value.recoveries, value.grants]) {
 			for (const [key, entry] of Object.entries(table)) {
-				if (entry.id === source || entry.id === target.id) delete table[key];
+				// A pending password reset follows the account; other credentials are revoked.
+				if (table === value.recoveries && key === account.passwordReset && entry.id === source) {
+					entry.id = target.id;
+				} else if (entry.id === source || entry.id === target.id) {
+					delete table[key];
+				}
 			}
 		}
 		if (Buffer.byteLength(JSON.stringify(value)) > 2 * 1024 * 1024) {
@@ -833,6 +841,50 @@ export class CopaAccounts {
 		return { id, deleted: true };
 	}
 
+	async resetPassword(source: unknown, confirmation?: string) {
+		const { id } = nameOf(source);
+		const inspect = (value: Registry) => {
+			const account = value.accounts[id];
+			if (!account?.password) throw new AccountError(404, 'Conta registrada não encontrada.');
+			return {
+				account,
+				confirmation: hash(JSON.stringify([
+					id, account.name, account.password, account.passwordReset, !!account.disabled,
+				])),
+			};
+		};
+		if (confirmation === undefined) {
+			const { value } = await (this.source || storage()).read();
+			const review = inspect(value);
+			return { id, name: review.account.name, confirmation: review.confirmation };
+		}
+		const recovery = secret();
+		const result = await this.change(value => {
+			const review = inspect(value);
+			if (review.confirmation !== confirmation) throw new AccountError(409, 'O registro mudou. Confira a conta novamente.');
+			const expires = this.now() + DAY;
+			const key = this.issueRecovery(value, id, recovery, expires);
+			review.account.passwordReset = key;
+			for (const [key, grant] of Object.entries(value.grants)) {
+				if (grant.id === id) delete value.grants[key];
+			}
+			return { name: review.account.name, recovery, expires };
+		}, false, false);
+		revokeLive(id);
+		return result;
+	}
+
+	private issueRecovery(value: Registry, id: string, recovery: string, expires: number) {
+		for (const table of [value.recoveries, value.sessions]) {
+			for (const [key, entry] of Object.entries(table)) {
+				if (entry.id === id) delete table[key];
+			}
+		}
+		const key = hash(recovery);
+		value.recoveries[key] = { id, expires };
+		return key;
+	}
+
 	async admin(action: string, names: unknown, regions?: unknown) {
 		if (action === 'preview-userr360-migration') {
 			// The ordinary read path backfills legacy dates. A preview must never write to R2.
@@ -903,14 +955,12 @@ export class CopaAccounts {
 						throw new AccountError(404, 'Conta não encontrada.');
 					account.disabled = action === 'disable';
 				} else if (action === 'recover' && users.length === 1 && account) {
-					for (const [key, session] of Object.entries(value.recoveries))
-						if (session.id === user.id)
-							delete value.recoveries[key];
-					value.recoveries[hash(recovery)] = { id: user.id, expires: this.now() + DAY };
+					this.issueRecovery(value, user.id, recovery, this.now() + DAY);
+					delete account.passwordReset;
 					account.disabled = true;
 				} else
 					throw new AccountError(400, 'Ação inválida.');
-				if (action === 'disable' || action === 'recover') {
+				if (action === 'disable') {
 					for (const [key, session] of Object.entries(value.sessions))
 						if (session.id === user.id)
 							delete value.sessions[key];
@@ -922,22 +972,35 @@ export class CopaAccounts {
 		return result;
 	}
 	async recover(token: unknown, password: unknown) {
-		if (typeof token !== 'string')
+		if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token))
 			throw new AccountError(401, 'Recuperação inválida.');
+		const key = hash(token);
+		const { value } = await this.read();
+		const pending = value.recoveries[key];
+		if (!pending || pending.expires <= this.now()) throw new AccountError(401, 'Recuperação inválida.');
+		const account = value.accounts[pending.id];
+		if (account?.passwordReset === key && await matches(password, account.password)) {
+			throw new AccountError(400, 'Escolha uma senha diferente da anterior.');
+		}
 		const encoded = await passwordHash(password);
 		return this.change(value => {
-			const recovery = value.recoveries[hash(token)];
+			const recovery = value.recoveries[key];
 			if (!recovery || recovery.expires <= this.now())
 				throw new AccountError(401, 'Recuperação inválida.');
-			delete value.recoveries[hash(token)];
 			const account = value.accounts[recovery.id];
+			if (!account || (account.passwordReset && account.passwordReset !== key)) {
+				throw new AccountError(401, 'Recuperação inválida.');
+			}
+			delete value.recoveries[key];
+			const reset = account.passwordReset === key;
+			delete account.passwordReset;
 			if (!account.password) account.registeredAt = new Date(this.now()).toISOString();
 			account.password = encoded;
-			account.disabled = false;
+			if (!reset) account.disabled = false;
 			for (const [key, session] of Object.entries(value.sessions))
 				if (session.id === recovery.id)
 					delete value.sessions[key];
-			return this.issue(value, recovery.id);
+			return account.disabled ? { disabled: true } : this.issue(value, recovery.id);
 		}, true);
 	}
 }
@@ -1066,6 +1129,12 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 							source: data.source, nickname: data.nickname,
 							confirmation: data.action === 'delete-account' ? data.confirmation : undefined,
 						});
+					} else if (data.action === 'preview-password-reset' || data.action === 'reset-password') {
+						const reset = data.action === 'reset-password';
+						if (reset && typeof data.confirmation !== 'string') {
+							throw new AccountError(400, 'Confirmação obrigatória.');
+						}
+						result = await service.resetPassword(data.source, reset ? data.confirmation : undefined);
 					} else if (data.action === 'preview-nickname' || data.action === 'change-nickname') {
 						if (data.action === 'change-nickname' && typeof data.confirmation !== 'string') {
 							throw new AccountError(400, 'Confirmação obrigatória.');

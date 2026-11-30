@@ -549,6 +549,68 @@ describe('Copa private accounts', () => {
 		await accounts.admin('release', ['Player B']);
 		assert((await accounts.authenticate('register', 'Player B', password)).token);
 	});
+	it('requires a fresh confirmation, revokes sessions and grants, and preserves the profile during password reset', async () => {
+		let now = Date.now();
+		const store = fixture();
+		const service = new CopaAccounts(store, () => now);
+		const first = await service.authenticate('register', 'Reset QA', password);
+		const second = await service.authenticate('login', 'Reset QA', password);
+		await service.grant(first.token, challenge);
+		const account = store.value().accounts.resetqa;
+		Object.assign(account, {
+			nicknameColor: '#75e5fb', avatar: 'oguri-cap', badges: ['Kanto'], achievements: ['Finalista'],
+			campaignHistoryId: 'fixture', photoVersion: 'fixture',
+			partner: { species: 'sylveon', shiny: true, scale: 110 },
+		});
+		const before = structuredClone(store.value());
+		const review = await service.resetPassword('resetqa');
+		assert.deepEqual(Object.keys(review).sort(), ['confirmation', 'id', 'name']);
+		assert.deepEqual(store.value(), before);
+		await assert.rejects(service.resetPassword('resetqa', 'invalid'), { status: 409 });
+		assert.deepEqual(store.value(), before);
+		const active = makeUser('Reset Observer');
+		active.connections[0].copaSession = { id: 'resetqa', session: 'fixture', expires: now + 60000 };
+		let reset;
+		try {
+			reset = await service.resetPassword('resetqa', review.confirmation);
+			assert.equal(active.connections.length, 0);
+		} finally {
+			active.destroy();
+		}
+		assert.equal(reset.expires, now + 86400000);
+		assert(!JSON.stringify(store.value()).includes(reset.recovery));
+		assert(!Object.values(store.value().grants).some(grant => grant.id === 'resetqa'));
+		await assert.rejects(service.grant(first.token, challenge), { status: 401 });
+		await assert.rejects(service.grant(second.token, challenge), { status: 401 });
+		await assert.rejects(service.consume(challenge.split('|')[1], 'resetqa'), { status: 401 });
+		await assert.rejects(service.authenticate('login', 'Reset QA', password), { status: 401 });
+		await assert.rejects(service.resetPassword('resetqa', review.confirmation), { status: 409 });
+		const next = await service.resetPassword('resetqa');
+		const replacement = await service.resetPassword('resetqa', next.confirmation);
+		await assert.rejects(service.recover(reset.recovery, 'new fixture password'), { status: 401 });
+		now = replacement.expires;
+		const restarted = new CopaAccounts(store, () => now);
+		await assert.rejects(restarted.recover(replacement.recovery, 'new fixture password'), { status: 401 });
+		const afterExpiry = await restarted.resetPassword('resetqa');
+		const { recovery } = await restarted.resetPassword('resetqa', afterExpiry.confirmation);
+		await assert.rejects(restarted.recover(recovery, password), { status: 400 });
+		const updated = await restarted.recover(recovery, 'new fixture password');
+		assert(updated.token);
+		await assert.rejects(restarted.recover(recovery, 'another fixture password'), { status: 401 });
+		await assert.rejects(restarted.authenticate('login', 'Reset QA', password), { status: 401 });
+		assert((await restarted.authenticate('login', 'Reset QA', 'new fixture password')).token);
+		const { password: savedHash, ...profile } = store.value().accounts.resetqa;
+		const { password: oldHash, ...oldProfile } = before.accounts.resetqa;
+		assert.notEqual(savedHash, oldHash);
+		assert(!savedHash.includes('new fixture password'));
+		assert.deepEqual(profile, oldProfile);
+
+		await service.admin('disable', ['Reset QA']);
+		const disabledReview = await service.resetPassword('resetqa');
+		const disabledReset = await service.resetPassword('resetqa', disabledReview.confirmation);
+		assert.deepEqual(await service.recover(disabledReset.recovery, 'disabled fixture password'), { disabled: true });
+		assert(store.value().accounts.resetqa.disabled);
+	});
 	it('creates a single permanent account under concurrent R2 conditional writes', async () => {
 		const store = fixture();
 		const a = new CopaAccounts(store), b = new CopaAccounts(store);
