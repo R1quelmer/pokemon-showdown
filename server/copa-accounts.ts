@@ -20,12 +20,13 @@ const migrationNickname = 'Userr_360';
 const registryKey = 'copa-accounts/v1/registry.json';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
-interface Partner { species: string; shiny: boolean }
+interface ProfilePokemon { species: string; shiny: boolean }
+interface Partner extends ProfilePokemon { scale?: number }
 export const PROFILE_REGIONS = ['Kanto', 'Johto', 'Hoenn', 'Sinnoh', 'Unova', 'Kalos', 'Alola', 'Galar', 'Hisui', 'Paldea'] as const;
 type ProfileRegion = typeof PROFILE_REGIONS[number];
 interface TrainerCompetition {
 	region: ProfileRegion | '';
-	dreamTeam: (Partner | null)[];
+	dreamTeam: (ProfilePokemon | null)[];
 }
 interface TrainerCard extends TrainerCompetition {
 	bio: string;
@@ -224,8 +225,8 @@ function getTrainerSpeciesCatalog() {
 	}
 	return (trainerSpeciesCatalog = [...entries.values()].sort((a, b) => a.name.localeCompare(b.name)));
 }
-function profilePokemon(input: unknown): Partner {
-	const data = input as Partial<Partner> | undefined;
+function profilePokemon(input: unknown): ProfilePokemon {
+	const data = input as Partial<ProfilePokemon> | undefined;
 	if (typeof data?.species !== 'string' || !/^[a-z0-9]{1,32}$/.test(data.species) || typeof data.shiny !== 'boolean') {
 		throw new AccountError(400, 'Pokémon inválido.');
 	}
@@ -234,6 +235,26 @@ function profilePokemon(input: unknown): Partner {
 		throw new AccountError(400, 'Escolha uma espécie ou forma do National Dex.');
 	}
 	return { species: species.id, shiny: data.shiny };
+}
+function profilePartner(input: unknown): Partner {
+	const partner = profilePokemon(input);
+	const scale = (input as Partial<Partner>).scale;
+	if (scale !== undefined && (!Number.isInteger(scale) || scale < 50 || scale > 150)) {
+		throw new AccountError(400, 'Escolha uma escala entre 50% e 150%.');
+	}
+	return scale === undefined ? partner : { ...partner, scale };
+}
+function nicknameColor(choice: unknown) {
+	if (typeof choice === 'string' && Object.hasOwn(LEGACY_NICKNAME_COLORS, choice)) {
+		choice = LEGACY_NICKNAME_COLORS[choice];
+	}
+	if (choice !== null && (typeof choice !== 'string' || !/^#[0-9a-f]{6}$/i.test(choice))) {
+		throw new AccountError(400, 'Informe uma cor HEX com seis dígitos.');
+	}
+	if (choice && !readableNicknameHex(choice)) {
+		throw new AccountError(400, 'Escolha uma cor mais clara para manter o contraste do nickname.');
+	}
+	return choice?.toLowerCase();
 }
 function trainerLabels(input: unknown): string[] {
 	if (!Array.isArray(input) || input.length > 12 || !input.every(label =>
@@ -359,16 +380,7 @@ export class CopaAccounts {
 		}, true);
 	}
 	async setNicknameColor(token: unknown, choice: unknown) {
-		if (typeof choice === 'string' && Object.hasOwn(LEGACY_NICKNAME_COLORS, choice)) {
-			choice = LEGACY_NICKNAME_COLORS[choice];
-		}
-		if (choice !== null && (typeof choice !== 'string' || !/^#[0-9a-f]{6}$/i.test(choice))) {
-			throw new AccountError(400, 'Informe uma cor HEX com seis dígitos.');
-		}
-		if (choice && !readableNicknameHex(choice)) {
-			throw new AccountError(400, 'Escolha uma cor mais clara para manter o contraste do nickname.');
-		}
-		const color = choice?.toLowerCase();
+		const color = nicknameColor(choice);
 		return this.change(value => {
 			const session = this.session(value, token);
 			const account = value.accounts[session.id];
@@ -444,7 +456,9 @@ export class CopaAccounts {
 		return { photoVersion };
 	}
 
-	async setTrainer(token: unknown, input: unknown, photo?: unknown) {
+	async setTrainer(token: unknown, input: unknown, photo?: unknown, cosmetics?: {
+		avatar?: unknown, partner?: unknown, nicknameColor?: unknown,
+	}) {
 		const data = input as Pick<TrainerCard, 'bio' | 'banner'> | undefined;
 		if (typeof data?.bio !== 'string' || data.bio.length > 360 || !validTrainerBanner(data.banner)) {
 			throw new AccountError(400, 'Perfil inválido. Use uma imagem leve e até 360 caracteres na biografia.');
@@ -453,15 +467,33 @@ export class CopaAccounts {
 		if (bytes === false || (bytes && bytes.length > maxCopaPhotoSize)) {
 			throw new AccountError(400, 'Envie um JPEG de 600 × 240 pixels com até 128 KiB.');
 		}
+		const avatar = cosmetics?.avatar;
+		if (avatar !== undefined && (typeof avatar !== 'string' || !/^#?[a-z0-9][a-z0-9.-]{0,79}$/.test(avatar))) {
+			throw new AccountError(400, 'Escolha um avatar disponível para a sua conta.');
+		}
+		const partner = cosmetics?.partner == null ? undefined : profilePartner(cosmetics.partner);
+		const color = cosmetics?.nicknameColor === undefined ? undefined : nicknameColor(cosmetics.nicknameColor);
+		const selectedAvatar = (account: Account, id: string) => {
+			if (avatar === undefined) return;
+			for (const candidate of [id, ...account.previousNicknameIds || []]) {
+				const allowed = global.Users?.Avatars?.canUse(candidate as ID, avatar);
+				if (allowed) return allowed;
+			}
+			throw new AccountError(400, 'Escolha um avatar disponível para a sua conta.');
+		};
 		let storageId: string | undefined;
 		const version = bytes ? secret() : null;
 		if (bytes && version) {
 			const { value } = await this.read();
 			const session = this.session(value, token);
-			storageId = value.accounts[session.id].photoStorageId || session.id;
+			const account = value.accounts[session.id];
+			selectedAvatar(account, session.id);
+			storageId = account.photoStorageId || session.id;
 			// Stage an immutable object before publishing its reference with the card.
 			await writeCopaPhoto(storageId, version, bytes);
 		}
+		const changesMembers = photo !== undefined || avatar !== undefined ||
+			cosmetics?.partner !== undefined || cosmetics?.nicknameColor !== undefined;
 		const saved = await this.change(value => {
 			const session = this.session(value, token);
 			const account = value.accounts[session.id];
@@ -469,6 +501,10 @@ export class CopaAccounts {
 			if (storageId && storageId !== currentStorageId) {
 				throw new AccountError(409, 'A conta foi alterada. Tente novamente.');
 			}
+			const nextAvatar = selectedAvatar(account, session.id);
+			if (nextAvatar) account.avatar = nextAvatar;
+			if (cosmetics?.partner !== undefined) account.partner = partner;
+			if (cosmetics?.nicknameColor !== undefined) account.nicknameColor = color;
 			const card: TrainerCard = {
 				region: account.trainerCard?.region || '', dreamTeam: account.trainerCard?.dreamTeam || Array(6).fill(null),
 				bio: data.bio.trim(), banner: data.banner,
@@ -477,8 +513,18 @@ export class CopaAccounts {
 			account.trainerCard = card;
 			if (version) account.photoVersion = version;
 			else if (photo === null) delete account.photoVersion;
-			return { card, previous, storageId: currentStorageId, photoVersion: account.photoVersion || null };
-		}, photo !== undefined, false);
+			return {
+				card, previous, storageId: currentStorageId, photoVersion: account.photoVersion || null,
+				id: session.id, avatar: nextAvatar,
+			};
+		}, changesMembers, false);
+		if (saved.avatar) {
+			const user = global.Users?.getExact(saved.id);
+			if (user?.connections.some(connection => connection.hasCopaSession(user))) {
+				user.avatar = saved.avatar;
+				user.update();
+			}
+		}
 		if (photo !== undefined && saved.previous) {
 			await writeCopaPhoto(saved.storageId, saved.previous, null).catch(() => {});
 		}
@@ -1056,7 +1102,7 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 				} else if (action === 'nickname-color') {
 					result = await service.setNicknameColor(token, data.color);
 				} else if (action === 'save-profile') {
-					result = await service.setTrainer(token, data.card, data.photo);
+					result = await service.setTrainer(token, data.card, data.photo, data);
 				} else if (action === 'edit-trainer') {
 					result = await service.setTrainer(token, data.card);
 				} else if (action === 'partner')
