@@ -14,6 +14,7 @@
 import { handleReplayRequest } from './copa-replays';
 import { handleTeamRequest } from './copa-teams';
 import { handleAccountRequest } from './copa-accounts';
+import { handleCopaLegacySprite } from './copa-legacy-sprites';
 import { watchCopaConnection } from './copa-connection-liveness';
 import * as fs from 'fs';
 import * as http from 'http';
@@ -347,6 +348,7 @@ export class ServerStream extends Streams.ObjectReadWriteStream<string> {
 			const staticServer = new StaticServer('./server/static');
 			const staticRequestHandler = (req: http.IncomingMessage, res: http.ServerResponse) => {
 				if (handleAccountRequest(req, res)) return;
+				if (handleCopaLegacySprite(req, res)) return;
 				// console.log(`static rq: ${req.socket.remoteAddress}:${req.socket.remotePort} -> ${req.socket.localAddress}:${req.socket.localPort} - ${req.method} ${req.url} ${req.httpVersion} - ${req.rawHeaders.join('|')}`);
 				req.resume();
 				req.addListener('end', () => {
