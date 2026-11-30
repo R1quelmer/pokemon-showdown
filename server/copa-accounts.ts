@@ -25,7 +25,7 @@ const registryKey = 'copa-accounts/v1/registry.json';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
 interface ProfilePokemon { species: string; shiny: boolean }
-interface Partner extends ProfilePokemon { scale?: number }
+interface Partner extends ProfilePokemon { scale?: number, x?: number, y?: number }
 export const PROFILE_REGIONS = ['Kanto', 'Johto', 'Hoenn', 'Sinnoh', 'Unova', 'Kalos', 'Alola', 'Galar', 'Hisui', 'Paldea'] as const;
 type ProfileRegion = typeof PROFILE_REGIONS[number];
 interface TrainerCompetition {
@@ -260,11 +260,15 @@ function profilePokemon(input: unknown): ProfilePokemon {
 }
 function profilePartner(input: unknown): Partner {
 	const partner = profilePokemon(input);
-	const scale = (input as Partial<Partner>).scale;
+	const { scale, x, y } = input as Partial<Partner>;
 	if (scale !== undefined && (!Number.isInteger(scale) || scale < 50 || scale > 150)) {
 		throw new AccountError(400, 'Escolha uma escala entre 50% e 150%.');
 	}
-	return scale === undefined ? partner : { ...partner, scale };
+	if ((x !== undefined && (!Number.isInteger(x) || x < -2 || x > 16)) ||
+		(y !== undefined && (!Number.isInteger(y) || y < -16 || y > 8))) {
+		throw new AccountError(400, 'Posição do parceiro fora dos limites.');
+	}
+	return { ...partner, ...(scale === undefined ? {} : { scale }), ...(x ? { x } : {}), ...(y ? { y } : {}) };
 }
 function nicknameColor(choice: unknown) {
 	if (typeof choice === 'string' && Object.hasOwn(LEGACY_NICKNAME_COLORS, choice)) {
