@@ -444,22 +444,47 @@ export class CopaAccounts {
 		return { photoVersion };
 	}
 
-	async setTrainer(token: unknown, input: unknown) {
+	async setTrainer(token: unknown, input: unknown, photo?: unknown) {
 		const data = input as Pick<TrainerCard, 'bio' | 'banner'> | undefined;
 		if (typeof data?.bio !== 'string' || data.bio.length > 360 || !validTrainerBanner(data.banner)) {
 			throw new AccountError(400, 'Perfil inválido. Use uma imagem leve e até 360 caracteres na biografia.');
 		}
-		return this.change(value => {
+		const bytes = photo === undefined || photo === null ? null : decodeCopaJpeg(photo, 600, 240);
+		if (bytes === false || (bytes && bytes.length > maxCopaPhotoSize)) {
+			throw new AccountError(400, 'Envie um JPEG de 600 × 240 pixels com até 128 KiB.');
+		}
+		let storageId: string | undefined;
+		const version = bytes ? secret() : null;
+		if (bytes && version) {
+			const { value } = await this.read();
+			const session = this.session(value, token);
+			storageId = value.accounts[session.id].photoStorageId || session.id;
+			// Stage an immutable object before publishing its reference with the card.
+			await writeCopaPhoto(storageId, version, bytes);
+		}
+		const saved = await this.change(value => {
 			const session = this.session(value, token);
 			const account = value.accounts[session.id];
+			const currentStorageId = account.photoStorageId || session.id;
+			if (storageId && storageId !== currentStorageId) {
+				throw new AccountError(409, 'A conta foi alterada. Tente novamente.');
+			}
 			const card: TrainerCard = {
 				region: account.trainerCard?.region || '', dreamTeam: account.trainerCard?.dreamTeam || Array(6).fill(null),
 				bio: data.bio.trim(), banner: data.banner,
 			};
+			const previous = account.photoVersion;
 			account.trainerCard = card;
-			return { card };
-		}, false, false);
+			if (version) account.photoVersion = version;
+			else if (photo === null) delete account.photoVersion;
+			return { card, previous, storageId: currentStorageId, photoVersion: account.photoVersion || null };
+		}, photo !== undefined, false);
+		if (photo !== undefined && saved.previous) {
+			await writeCopaPhoto(saved.storageId, saved.previous, null).catch(() => {});
+		}
+		return { card: saved.card, photoVersion: saved.photoVersion };
 	}
+
 	private async adminTrainer(action: string, name: unknown, input: unknown) {
 		const { id } = nameOf(name);
 		if (action === 'get-trainer') {
@@ -957,6 +982,7 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 	// Decode UTF-8 across transport chunks before parsing password JSON.
 	req.setEncoding('utf8');
 	const bodyLimit = path === '/copa-rinha/accounts/photo' ? 176000 :
+		path === '/copa-rinha/accounts/save-profile' ? 185000 :
 		path === '/copa-rinha/accounts/admin' ? 16384 :
 		path === '/copa-rinha/accounts/edit-trainer' ? 10240 : 8192;
 	let body = '', oversized = false;
@@ -1029,6 +1055,8 @@ export function handleAccountRequest(req: IncomingMessage, res: ServerResponse, 
 					result = await service.setPhoto(token, data.photo);
 				} else if (action === 'nickname-color') {
 					result = await service.setNicknameColor(token, data.color);
+				} else if (action === 'save-profile') {
+					result = await service.setTrainer(token, data.card, data.photo);
 				} else if (action === 'edit-trainer') {
 					result = await service.setTrainer(token, data.card);
 				} else if (action === 'partner')
